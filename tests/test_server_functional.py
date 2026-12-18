@@ -201,6 +201,15 @@ class TestListTools:
         assert "is_hidden" in props
 
     @pytest.mark.asyncio
+    async def test_update_workout_describes_its_change_report(self):
+        tools = await list_tools()
+        uw = next(t for t in tools if t.name == "tp_update_workout")
+        for key in ("changed", "structure_changed", "planned_check"):
+            assert key in uw.description, key
+            # Output only: none of these is an input parameter.
+            assert key not in uw.input_schema["properties"], key
+
+    @pytest.mark.asyncio
     async def test_workout_tools_schema_advertises_datetime_dates(self):
         """Create/update workout schemas should document datetime support."""
         tools = await list_tools()

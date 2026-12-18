@@ -301,7 +301,11 @@ TOOLS = [
             "interval structure format as tp_create_workout plus an optional native "
             "structured_workout payload, then fetches existing, merges, and saves. "
             "description replaces the existing text by default; set "
-            "description_mode='append' to add to it instead."
+            "description_mode='append' to add to it instead. "
+            "The result reports the save: changed (fields written), "
+            "structure_changed (false means the structured steps were NOT "
+            "touched, even if the description was), and planned_check (whether "
+            "TrainingPeaks stored planned duration/distance/TSS as sent)."
         ),
         input_schema={
             "type": "object",

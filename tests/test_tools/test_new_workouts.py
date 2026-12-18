@@ -1305,3 +1305,287 @@ class TestUpdateDescriptionMode:
         assert result["error_code"] == "VALIDATION_ERROR"
         assert "description_mode" in result["message"]
         mock_client.assert_not_called()
+
+
+class TestUpdateChangeReport:
+    """tp_update_workout reports what the save wrote and what TrainingPeaks stored."""
+
+    STRUCTURE = {
+        "steps": [
+            {"name": "Warm Up", "duration_seconds": 600, "intensity_min": 40, "intensity_max": 55},
+            {"name": "Tempo", "duration_seconds": 1200, "intensity_min": 80, "intensity_max": 90},
+        ]
+    }
+
+    async def _update(self, existing, put_data=None, **kwargs):
+        get_response = APIResponse(success=True, data=dict(existing))
+        put_response = APIResponse(success=True, data=put_data)
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=get_response)
+            mock_instance.put = AsyncMock(return_value=put_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            result = await tp_update_workout(workout_id="1001", **kwargs)
+        return result, mock_instance.put.call_args[1]["json"]
+
+    def _planned_run(self, **extra):
+        """A planned (not completed) run with a structure and explicit planned values."""
+        base = {
+            "workoutId": 1001,
+            "title": "Tempo run",
+            "description": "10 min easy, 20 min tempo.",
+            "workoutDay": "2026-03-01T00:00:00",
+            "structure": '{"structure": [{"type": "step"}], "polyline": []}',
+            "totalTimePlanned": 1.7041666667,  # 102.25 min
+            "distancePlanned": 20600.0,
+            "tssPlanned": 108.0,
+        }
+        base.update(extra)
+        return base
+
+    # --- existing keys are untouched -------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_existing_result_keys_are_unchanged(self):
+        result, _ = await self._update({"workoutId": 1001, "title": "Old"}, title="New")
+        assert result["success"] is True
+        assert result["workout_id"] == 1001
+        assert result["message"] == "Workout updated successfully."
+
+    # --- changed ----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_title_only_update_reports_just_the_title(self):
+        result, _ = await self._update(self._planned_run(), title="Renamed")
+        assert result["changed"] == ["title"]
+        assert result["structure_changed"] is False
+        assert result["has_structure"] is True
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    async def test_every_plain_field_written_is_listed_by_parameter_name(self):
+        result, _ = await self._update(
+            {"workoutId": 1001, "title": "Old"},
+            sport="Run", subtype_id=5, title="New", description="Text", duration_minutes=60,
+            distance_km=10, tss_planned=50, tags="a,b", athlete_comment="ok", coach_comment="go",
+            feeling=3, rpe=4, is_hidden=True,
+        )
+        assert result["changed"] == [
+            "sport", "subtype_id", "title", "description", "duration_minutes", "distance_km",
+            "tss_planned", "tags", "athlete_comment", "coach_comment", "feeling", "rpe", "is_hidden",
+        ]
+        assert result["structure_changed"] is False
+        assert result["has_structure"] is False
+
+    @pytest.mark.asyncio
+    async def test_no_fields_given_reports_nothing_changed(self):
+        result, _ = await self._update({"workoutId": 1001, "title": "Old"})
+        assert result["success"] is True
+        assert result["changed"] == []
+
+    @pytest.mark.asyncio
+    async def test_append_is_marked(self):
+        result, _ = await self._update(
+            {"workoutId": 1001, "description": "Old."}, description="More.", description_mode="append",
+        )
+        assert result["changed"] == ["description (append)"]
+
+    @pytest.mark.asyncio
+    async def test_datetime_date_reports_the_start_time_too(self):
+        result, payload = await self._update({"workoutId": 1001}, date="2026-04-14T16:45:00")
+        assert result["changed"] == ["date", "start_time_planned"]
+        assert payload["startTimePlanned"] == "2026-04-14T16:45:00"
+
+    @pytest.mark.asyncio
+    async def test_date_only_move_reports_the_start_time_it_carried_along(self):
+        result, payload = await self._update(
+            {"workoutId": 1001, "startTimePlanned": "2026-03-01T07:15:00"}, date="2026-03-03",
+        )
+        assert result["changed"] == ["date", "start_time_planned (moved with date)"]
+        assert payload["startTimePlanned"] == "2026-03-03T07:15:00"
+
+    @pytest.mark.asyncio
+    async def test_date_only_without_a_start_time_reports_only_the_date(self):
+        result, payload = await self._update({"workoutId": 1001}, date="2026-03-03")
+        assert result["changed"] == ["date"]
+        assert "startTimePlanned" not in payload
+
+    # --- structure --------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_structure_alone_reports_the_values_it_derived(self):
+        result, payload = await self._update(self._planned_run(ifPlanned=0.9), structure=self.STRUCTURE)
+        assert result["changed"] == [
+            "duration_minutes (from structure)", "tss_planned (from structure)", "structure",
+            "if_planned (from structure)",
+        ]
+        assert result["structure_changed"] is True
+        assert result["has_structure"] is True
+        # Planned values the caller did not send were overwritten from the structure
+        # (600 s + 1200 s = 30 min) ...
+        assert payload["totalTimePlanned"] == pytest.approx(0.5)
+        assert payload["tssPlanned"] == pytest.approx(30.2, abs=0.1)
+        # ... while distance, which is never derived, is left alone and not listed.
+        assert payload["distancePlanned"] == 20600.0
+
+    @pytest.mark.asyncio
+    async def test_structure_with_explicit_values_reports_them_as_given(self):
+        result, payload = await self._update(
+            self._planned_run(ifPlanned=0.9),
+            structure=self.STRUCTURE, duration_minutes=102.25, distance_km=20.6, tss_planned=108,
+        )
+        assert result["changed"] == [
+            "duration_minutes", "distance_km", "tss_planned", "structure", "if_planned (cleared)",
+        ]
+        assert "ifPlanned" not in payload
+        assert payload["tssPlanned"] == 108
+
+    @pytest.mark.asyncio
+    async def test_native_structured_workout_counts_as_a_structure_change(self):
+        native = {
+            "structure": [], "polyline": [], "primaryLengthMetric": "duration",
+            "primaryIntensityMetric": "percentOfFtp", "primaryIntensityTargetOrRange": "range",
+        }
+        result, payload = await self._update({"workoutId": 1001, "title": "Old"}, structured_workout=native)
+        assert result["structure_changed"] is True
+        assert result["has_structure"] is True
+        assert result["changed"] == ["structure"]
+        assert json.loads(payload["structure"]) == native
+
+    # --- description without structure ------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_description_change_on_a_planned_structured_workout_warns(self):
+        result, payload = await self._update(self._planned_run(), description="15 min easy, 20 min tempo.")
+        assert result["success"] is True
+        assert result["changed"] == ["description"]
+        assert result["structure_changed"] is False
+        assert result["has_structure"] is True
+        assert len(result["warnings"]) == 1
+        assert "no structure was sent" in result["warnings"][0]
+        # The save itself is unchanged: the old structure is sent back as it was.
+        assert payload["structure"] == self._planned_run()["structure"]
+
+    @pytest.mark.asyncio
+    async def test_appending_to_a_planned_structured_workout_warns_too(self):
+        result, _ = await self._update(self._planned_run(), description="Note.", description_mode="append")
+        assert "no structure was sent" in result["warnings"][0]
+
+    @pytest.mark.asyncio
+    async def test_no_warning_when_the_structure_is_sent_with_the_description(self):
+        result, _ = await self._update(
+            self._planned_run(), description="10 min easy, 20 min tempo.", structure=self.STRUCTURE,
+        )
+        assert result["structure_changed"] is True
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    async def test_no_warning_without_a_structure_on_the_workout(self):
+        existing = self._planned_run()
+        del existing["structure"]
+        result, _ = await self._update(existing, description="New text.")
+        assert result["has_structure"] is False
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("done", [{"completed": True}, {"totalTime": 1.65}])
+    async def test_no_warning_on_a_completed_workout(self, done):
+        result, _ = await self._update(self._planned_run(**done), description="Debrief: felt good.")
+        assert result["has_structure"] is True
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    async def test_no_warning_for_a_title_only_change(self):
+        result, _ = await self._update(self._planned_run(), title="Renamed")
+        assert "warnings" not in result
+
+    # --- planned values TrainingPeaks stored ------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_planned_check_unavailable_when_the_save_returns_nothing(self):
+        result, _ = await self._update(self._planned_run(), put_data=None, title="Renamed")
+        assert result["planned_check"] == "unavailable"
+        assert "planned_values_changed" not in result
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    async def test_planned_check_unavailable_when_the_response_has_no_planned_fields(self):
+        result, _ = await self._update(self._planned_run(), put_data={"workoutId": 1001}, title="Renamed")
+        assert result["planned_check"] == "unavailable"
+
+    @pytest.mark.asyncio
+    async def test_planned_check_unchanged_when_values_come_back_as_sent(self):
+        stored = self._planned_run(title="Renamed", totalTimePlanned=1.70417)  # rounding only
+        result, _ = await self._update(self._planned_run(), put_data=stored, title="Renamed")
+        assert result["planned_check"] == "unchanged"
+        assert "planned_values_changed" not in result
+        assert "warnings" not in result
+
+    @pytest.mark.asyncio
+    async def test_planned_check_reports_values_trainingpeaks_recomputed(self):
+        # A title-only save after which TrainingPeaks holds recomputed distance and TSS.
+        stored = self._planned_run(title="Renamed", distancePlanned=21784.0, tssPlanned=111.59)
+        result, payload = await self._update(self._planned_run(), put_data=stored, title="Renamed")
+
+        assert payload["distancePlanned"] == 20600.0  # what was sent: the values as they were
+        assert result["success"] is True
+        assert result["changed"] == ["title"]
+        assert result["planned_check"] == "changed"
+        assert result["planned_values_changed"] == {
+            "distance_km": {"sent": 20.6, "stored": 21.784},
+            "tss_planned": {"sent": 108.0, "stored": 111.59},
+        }
+        assert len(result["warnings"]) == 1
+        assert "distance_km 20.6 -> 21.784" in result["warnings"][0]
+        assert "tss_planned 108.0 -> 111.59" in result["warnings"][0]
+
+    @pytest.mark.asyncio
+    async def test_planned_check_reports_a_value_that_appeared_or_vanished(self):
+        existing = self._planned_run()
+        del existing["distancePlanned"]
+        stored = self._planned_run(tssPlanned=None)  # distance appeared, TSS cleared
+        result, _ = await self._update(existing, put_data=stored, title="Renamed")
+        assert result["planned_values_changed"] == {
+            "distance_km": {"sent": None, "stored": 20.6},
+            "tss_planned": {"sent": 108.0, "stored": None},
+        }
+
+    @pytest.mark.asyncio
+    async def test_explicit_values_overridden_by_trainingpeaks_are_reported(self):
+        stored = self._planned_run(distancePlanned=21000.0)
+        result, _ = await self._update(self._planned_run(), put_data=stored, distance_km=20.6)
+        assert result["changed"] == ["distance_km"]
+        assert result["planned_values_changed"] == {"distance_km": {"sent": 20.6, "stored": 21.0}}
+
+    @pytest.mark.asyncio
+    async def test_both_warnings_can_appear_together(self):
+        stored = self._planned_run(tssPlanned=120.0)
+        result, _ = await self._update(self._planned_run(), put_data=stored, description="Changed text.")
+        assert len(result["warnings"]) == 2
+
+    # --- errors are untouched ---------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_failed_save_returns_the_error_without_a_report(self):
+        get_response = APIResponse(success=True, data=self._planned_run())
+        put_response = APIResponse(success=False, error_code=ErrorCode.API_ERROR, message="API error: 500")
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=get_response)
+            mock_instance.put = AsyncMock(return_value=put_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            result = await tp_update_workout(workout_id="1001", title="Renamed")
+        assert result == {"isError": True, "error_code": "API_ERROR", "message": "API error: 500"}
+
+    @pytest.mark.asyncio
+    async def test_a_fault_in_the_report_never_makes_a_saved_update_look_failed(self):
+        with patch("tp_mcp.tools.workouts._update_report", side_effect=RuntimeError("boom")):
+            result, payload = await self._update(self._planned_run(), title="Renamed")
+        assert payload["title"] == "Renamed"  # the save went out
+        assert result == {
+            "success": True,
+            "workout_id": 1001,
+            "message": "Workout updated successfully.",
+        }

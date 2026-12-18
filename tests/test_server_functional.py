@@ -168,6 +168,15 @@ class TestListTools:
             assert "compact" in t.description, name
 
     @pytest.mark.asyncio
+    async def test_planned_start_time_is_described_on_the_read_tools(self):
+        tools = await list_tools()
+        for name in ("tp_get_workouts", "tp_get_workout"):
+            t = next(t for t in tools if t.name == name)
+            assert "start_time_planned" in t.description, name
+            # Output only: no new input parameter.
+            assert "start_time_planned" not in t.input_schema["properties"], name
+
+    @pytest.mark.asyncio
     async def test_timezone_param_is_advertised_and_optional(self):
         tools = await list_tools()
         for name in ("tp_get_workout", "tp_analyze_workout"):

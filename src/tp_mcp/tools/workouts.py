@@ -200,9 +200,25 @@ def _file_count(raw: dict[str, Any]) -> int | None:
     return sum(len(raw.get(k) or []) for k in keys if isinstance(raw.get(k), list))
 
 
+def _planned_start_time(raw: dict[str, Any]) -> str | None:
+    """The planned start exactly as TrainingPeaks stores it, or ``None``.
+
+    ``startTimePlanned`` is the wall-clock time entered for the workout
+    (``YYYY-MM-DDTHH:MM:SS``, normally with no zone) - the value
+    ``tp_create_workout`` / ``tp_update_workout`` write when ``date`` carries a
+    time. It is passed through untouched: no parsing, no zone conversion.
+    """
+    value = raw.get("startTimePlanned")
+    return value if isinstance(value, str) and value else None
+
+
 def _compact_workout(w: Any, raw: dict[str, Any]) -> dict[str, Any]:
-    """One small row per workout: identity, numbers, and presence flags only."""
-    return {
+    """One small row per workout: identity, numbers, and presence flags only.
+
+    ``start_time_planned`` appears only on rows that have a planned start, so
+    rows without one cost nothing extra.
+    """
+    row: dict[str, Any] = {
         "id": str(w.id),
         "date": w.date.isoformat(),
         "sport": w.sport,
@@ -218,6 +234,10 @@ def _compact_workout(w: Any, raw: dict[str, Any]) -> dict[str, Any]:
         "has_structure": bool(raw.get("structure")),
         "file_count": _file_count(raw),
     }
+    start_time_planned = _planned_start_time(raw)
+    if start_time_planned is not None:
+        row["start_time_planned"] = start_time_planned
+    return row
 
 
 async def tp_get_workouts(
@@ -407,6 +427,8 @@ async def tp_get_workout(workout_id: str, timezone: str | None = None) -> dict[s
             result: dict[str, Any] = {
                 "id": str(workout.id),
                 "date": workout.date.isoformat(),
+                # Planned start as stored (wall-clock time as entered); None if unset.
+                "start_time_planned": _planned_start_time(raw_data),
                 "title": workout.title,
                 "sport": workout.sport,
                 "workout_type": workout.workout_type,

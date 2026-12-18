@@ -28,8 +28,8 @@ Ask your AI assistant things like:
 ### Workouts
 | Tool | Description |
 |------|-------------|
-| `tp_get_workouts` | List workouts in a date range (max 90 days); `compact: true` returns one small row per workout without description text |
-| `tp_get_workout` | Get full details for a single workout (file `uploaded_at` is TrainingPeaks server time, America/Denver; optional `timezone` adds `uploaded_at_local` converted from that) |
+| `tp_get_workouts` | List workouts in a date range (max 90 days); `compact: true` returns one small row per workout without description text (with `start_time_planned` on rows that have a planned start) |
+| `tp_get_workout` | Get full details for a single workout, including `start_time_planned` (the planned start as entered, wall-clock, no zone); file `uploaded_at` is TrainingPeaks server time, America/Denver, and optional `timezone` adds `uploaded_at_local` converted from that |
 | `tp_create_workout` | Create a workout with optional interval structure, auto-computed IF/TSS, and optional planned start time |
 | `tp_update_workout` | Update any field of an existing workout, including structured intervals and planned start time; `description_mode: "append"` adds to the description instead of replacing it |
 | `tp_delete_workout` | Delete a workout |

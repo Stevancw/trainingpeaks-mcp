@@ -207,7 +207,9 @@ TOOLS = [
             "Set compact=true for a small row per workout (ids, numbers, "
             "has_description/has_structure/file_count flags, title cut to 80 chars) "
             "without description text - use it for overviews, then tp_get_workout "
-            "for detail. Does NOT include strength-builder gym workouts — use "
+            "for detail. Compact rows carry start_time_planned (planned start as "
+            "entered, wall-clock, no zone) when one is set. "
+            "Does NOT include strength-builder gym workouts — use "
             "tp_get_strength_workouts for those."
         ),
         input_schema={
@@ -237,6 +239,8 @@ TOOLS = [
         name="tp_get_workout",
         description=(
             "Get workout details by ID. Use after tp_get_workouts. "
+            "start_time_planned is the planned start as entered (wall-clock, no "
+            "zone; null if unset). "
             "device_files/attachment_files uploaded_at is TrainingPeaks server time "
             "(America/Denver, no offset, NOT UTC); pass timezone to get "
             "uploaded_at_local alongside it, converted from that zone."

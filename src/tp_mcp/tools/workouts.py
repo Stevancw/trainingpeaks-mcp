@@ -664,6 +664,108 @@ def _merge_description(current: Any, new: str, mode: str) -> str:
     return f"{base}\n\n{new}"
 
 
+_DESCRIPTION_WITHOUT_STRUCTURE_WARNING = (
+    "description was changed but no structure was sent: the structured steps "
+    "(what a device follows) are unchanged. If the session itself changed, send structure too."
+)
+
+# Planned values compared after a save: (wire key, name in this tool's units,
+# factor from wire to tool units, decimals reported, tolerance in wire units).
+_PLANNED_FIELDS: tuple[tuple[str, str, float, int, float], ...] = (
+    ("totalTimePlanned", "duration_minutes", 60.0, 2, 0.0005),  # hours; ~2 s
+    ("distancePlanned", "distance_km", 0.001, 3, 1.0),  # metres; 1 m
+    ("tssPlanned", "tss_planned", 1.0, 2, 0.05),
+)
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _planned_value_differs(before: Any, after: Any, tolerance: float) -> bool:
+    """Numbers differ beyond ``tolerance``; anything else (such as ``None``) by inequality."""
+    if _is_number(before) and _is_number(after):
+        return bool(abs(before - after) > tolerance)
+    return bool(before != after)
+
+
+def _is_completed_workout(raw: dict[str, Any]) -> bool:
+    """Same rule as the read tools: flagged completed, or has an actual duration."""
+    return bool(raw.get("completed")) or raw.get("totalTime") is not None
+
+
+def _planned_values_changed_on_save(
+    sent: dict[str, Any], stored: Any,
+) -> dict[str, dict[str, Any]] | None:
+    """Compare the planned values sent in a save with the ones TrainingPeaks returned.
+
+    TrainingPeaks can recompute planned duration, distance and TSS itself (from
+    the structure and the athlete's thresholds), so what it holds after a save
+    is not always what was sent. Returns ``None`` when the save response does
+    not carry any planned value (nothing to compare), otherwise a dict of
+    ``{name: {"sent": x, "stored": y}}`` for each value that differs, in this
+    tool's units - empty when all match.
+    """
+    if not isinstance(stored, dict) or not any(key in stored for key, *_ in _PLANNED_FIELDS):
+        return None
+
+    def as_reported(value: Any, factor: float, decimals: int) -> Any:
+        return round(value * factor, decimals) if _is_number(value) else value
+
+    moved: dict[str, dict[str, Any]] = {}
+    for key, name, factor, decimals, tolerance in _PLANNED_FIELDS:
+        if key not in stored:
+            continue
+        before, after = sent.get(key), stored.get(key)
+        if _planned_value_differs(before, after, tolerance):
+            moved[name] = {
+                "sent": as_reported(before, factor, decimals),
+                "stored": as_reported(after, factor, decimals),
+            }
+    return moved
+
+
+def _update_report(
+    saved: dict[str, Any],
+    save_response: Any,
+    changed: list[str],
+    structure_sent: bool,
+    description_sent: bool,
+) -> dict[str, Any]:
+    """Describe a successful ``tp_update_workout`` save: what it wrote, what was stored.
+
+    ``saved`` is the workout object that was sent; ``save_response`` is whatever
+    TrainingPeaks returned for the save.
+    """
+    has_structure = bool(saved.get("structure"))
+    report: dict[str, Any] = {
+        "changed": changed,
+        "structure_changed": structure_sent,
+        "has_structure": has_structure,
+    }
+    warnings: list[str] = []
+    if description_sent and not structure_sent and has_structure and not _is_completed_workout(saved):
+        warnings.append(_DESCRIPTION_WITHOUT_STRUCTURE_WARNING)
+
+    moved = _planned_values_changed_on_save(saved, save_response)
+    if moved is None:
+        report["planned_check"] = "unavailable"
+    elif moved:
+        report["planned_check"] = "changed"
+        report["planned_values_changed"] = moved
+        detail = "; ".join(f"{name} {v['sent']} -> {v['stored']}" for name, v in moved.items())
+        warnings.append(
+            "TrainingPeaks saved planned values that differ from the ones this update sent "
+            f"(sent -> stored): {detail}. To override, send those values explicitly in another update."
+        )
+    else:
+        report["planned_check"] = "unchanged"
+
+    if warnings:
+        report["warnings"] = warnings
+    return report
+
+
 async def tp_update_workout(
     workout_id: str,
     sport: str | None = None,
@@ -697,7 +799,24 @@ async def tp_update_workout(
     effect when ``description`` is not given.
 
     Returns:
-        Dict with updated workout details or error.
+        Dict with ``success``, ``workout_id``, ``message`` and a report of the save:
+
+        - ``changed``: every field this call wrote, by parameter name. Values
+          taken from a structure rather than given explicitly are marked
+          ``"(from structure)"``; a start time carried along by a date-only
+          move is ``"start_time_planned (moved with date)"``.
+        - ``structure_changed``: whether this call replaced the structure.
+        - ``has_structure``: whether the workout has a structure after the save.
+        - ``planned_check``: ``"unchanged"`` when TrainingPeaks returned the
+          planned duration, distance and TSS as sent; ``"changed"`` when it
+          stored different ones (then ``planned_values_changed`` gives
+          ``sent`` and ``stored`` for each); ``"unavailable"`` when the save
+          response carried none of them.
+        - ``warnings`` (only when there is one): the description of a planned,
+          structured workout was changed without a structure, or planned
+          values were changed by TrainingPeaks.
+
+        Or an error dict.
     """
     if description_mode not in ("replace", "append"):
         return {
@@ -790,55 +909,81 @@ async def tp_update_workout(
                 "message": f"Workout {params.workout_id} not found",
             }
 
-        # Merge updates into existing workout
+        # Merge updates into existing workout. `changed` records every field
+        # this call writes, including the ones derived from a structure.
         existing = get_response.data
+        changed: list[str] = []
 
         if params.sport is not None:
             family_id, type_id = SPORT_TYPE_MAP[params.sport]
             existing["workoutTypeFamilyId"] = family_id
             existing["workoutTypeValueId"] = type_id
+            changed.append("sport")
         if params.subtype_id is not None:
             existing["workoutSubTypeId"] = params.subtype_id
+            changed.append("subtype_id")
         if params.title is not None:
             existing["title"] = params.title
+            changed.append("title")
         if params.description is not None:
             existing["description"] = _merge_description(
                 existing.get("description"), params.description, description_mode,
             )
+            changed.append("description (append)" if description_mode == "append" else "description")
         if params.date is not None:
             existing["workoutDay"] = _format_workout_day(params.date)
+            changed.append("date")
             if isinstance(params.date, datetime_type):
                 existing["startTimePlanned"] = _format_start_time_planned(params.date)
+                changed.append("start_time_planned")
             elif existing.get("startTimePlanned"):
                 shifted_start = _shift_start_time_planned(existing["startTimePlanned"], params.date)
                 if shifted_start is not None:
                     existing["startTimePlanned"] = shifted_start
+                    changed.append("start_time_planned (moved with date)")
         if effective_duration is not None:
             existing["totalTimePlanned"] = effective_duration / 60.0
+            changed.append(
+                "duration_minutes" if params.duration_minutes is not None else "duration_minutes (from structure)"
+            )
         if params.distance_km is not None:
             existing["distancePlanned"] = _km_to_m(params.distance_km)
+            changed.append("distance_km")
         if effective_tss is not None:
             existing["tssPlanned"] = effective_tss
+            changed.append("tss_planned" if params.tss_planned is not None else "tss_planned (from structure)")
         if params.tags is not None:
             existing["userTags"] = params.tags
+            changed.append("tags")
         if params.athlete_comment is not None:
             existing["athleteComments"] = params.athlete_comment
+            changed.append("athlete_comment")
         if params.coach_comment is not None:
             existing["coachComments"] = params.coach_comment
+            changed.append("coach_comment")
         if params.feeling is not None:
             existing["feeling"] = params.feeling
+            changed.append("feeling")
         if params.rpe is not None:
             existing["rpe"] = params.rpe
+            changed.append("rpe")
         if params.is_hidden is not None:
             existing["isHidden"] = params.is_hidden
+            changed.append("is_hidden")
+        structure_sent = False
         if params.structure is not None:
             existing["structure"] = json.dumps(structure_payload.wire_structure)
+            structure_sent = True
+            changed.append("structure")
             if effective_if is not None:
                 existing["ifPlanned"] = effective_if
-            else:
-                existing.pop("ifPlanned", None)
+                changed.append("if_planned (from structure)")
+            elif existing.pop("ifPlanned", None) is not None:
+                changed.append("if_planned (cleared)")
         elif raw_structure_payload is not None:
             existing["structure"] = raw_structure_payload
+            structure_sent = True
+            changed.append("structure")
 
         # PUT updated workout
         put_endpoint = f"/fitness/v6/athletes/{athlete_id}/workouts/{params.workout_id}"
@@ -851,11 +996,21 @@ async def tp_update_workout(
                 "message": put_response.message,
             }
 
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "workout_id": params.workout_id,
             "message": "Workout updated successfully.",
         }
+        try:
+            result.update(
+                _update_report(
+                    existing, put_response.data, changed, structure_sent, params.description is not None,
+                )
+            )
+        except Exception:
+            # The save succeeded; a fault in the report must never make it look failed.
+            logger.exception("Could not build the update report for workout %s", params.workout_id)
+        return result
 
 
 async def tp_delete_workout(workout_id: str) -> dict[str, Any]:

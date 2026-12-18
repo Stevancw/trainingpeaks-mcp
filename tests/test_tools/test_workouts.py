@@ -1086,3 +1086,82 @@ class TestPairingIdNamespaceHint:
             result = await tp_pair_workout(completed_workout_id="111", planned_workout_id="222")
 
         assert result == {"isError": True, "error_code": "RATE_LIMITED", "message": "Rate limited."}
+
+
+class TestPlannedStartTimeInReads:
+    """start_time_planned: the planned start as TrainingPeaks stores it, passed through untouched."""
+
+    async def _get_workout(self, detail):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=APIResponse(success=True, data=detail))
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            return await tp_get_workout("1001")
+
+    async def _get_workouts(self, raw, **kwargs):
+        with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
+            mock_instance = AsyncMock()
+            mock_instance.ensure_athlete_id = AsyncMock(return_value=123)
+            mock_instance.get = AsyncMock(return_value=APIResponse(success=True, data=raw))
+            mock_client.return_value.__aenter__.return_value = mock_instance
+            return await tp_get_workouts("2025-01-08", "2025-01-09", **kwargs)
+
+    @pytest.mark.asyncio
+    async def test_get_workout_returns_the_planned_start_as_stored(self, mock_api_responses):
+        detail = dict(mock_api_responses["workout_detail"], startTimePlanned="2025-01-08T11:20:00")
+        result = await self._get_workout(detail)
+
+        assert result["start_time_planned"] == "2025-01-08T11:20:00"
+        assert result["date"] == "2025-01-08"  # the date field itself is unchanged
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", ["absent", None, ""])
+    async def test_get_workout_planned_start_is_none_when_unset(self, mock_api_responses, stored):
+        detail = dict(mock_api_responses["workout_detail"])
+        if stored != "absent":
+            detail["startTimePlanned"] = stored
+        result = await self._get_workout(detail)
+
+        assert "start_time_planned" in result
+        assert result["start_time_planned"] is None
+
+    @pytest.mark.asyncio
+    async def test_get_workout_passes_an_offset_through_untouched(self, mock_api_responses):
+        detail = dict(mock_api_responses["workout_detail"], startTimePlanned="2025-01-08T16:45:00+02:00")
+        result = await self._get_workout(detail)
+
+        assert result["start_time_planned"] == "2025-01-08T16:45:00+02:00"
+
+    @pytest.mark.asyncio
+    async def test_compact_row_carries_the_planned_start_only_when_set(self, mock_api_responses):
+        raw = [dict(w) for w in mock_api_responses["workouts"]]
+        raw[1]["startTimePlanned"] = "2025-01-09T06:30:00"
+        result = await self._get_workouts(raw, compact=True)
+
+        without, with_start = result["workouts"]
+        assert "start_time_planned" not in without
+        assert with_start["start_time_planned"] == "2025-01-09T06:30:00"
+        # Exactly one extra key, and nothing else about the row changes.
+        assert set(with_start) - set(without) == {"start_time_planned"}
+        assert set(without) - set(with_start) == set()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stored", [None, ""])
+    async def test_compact_row_omits_an_empty_planned_start(self, mock_api_responses, stored):
+        raw = [dict(w, startTimePlanned=stored) for w in mock_api_responses["workouts"]]
+        result = await self._get_workouts(raw, compact=True)
+
+        assert all("start_time_planned" not in w for w in result["workouts"])
+
+    @pytest.mark.asyncio
+    async def test_default_rows_do_not_gain_the_field(self, mock_api_responses):
+        raw = [dict(w, startTimePlanned="2025-01-08T11:20:00") for w in mock_api_responses["workouts"]]
+        result = await self._get_workouts(raw)
+
+        assert "compact" not in result
+        assert all("start_time_planned" not in w for w in result["workouts"])
+        assert set(result["workouts"][0]) == {
+            "id", "date", "title", "type", "sport", "duration_planned", "duration_actual",
+            "distance_planned_km", "distance_actual_km", "tss", "tss_planned", "tss_actual", "description",
+        }

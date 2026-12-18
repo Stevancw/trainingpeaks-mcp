@@ -36,8 +36,11 @@ class TestCompactSize:
     @pytest.mark.asyncio
     async def test_workouts_28d_compact_is_at_least_a_third_smaller(self):
         raw = json.loads((FIXTURES / "workouts_28d_v6.json").read_text())
-        full = await _call("workouts", tp_get_workouts, raw, "2026-09-30", "2026-10-27")
-        compact = await _call("workouts", tp_get_workouts, raw, "2026-09-30", "2026-10-27", compact=True)
+        # Every workout in the fixture has a planned start; measure the fixed
+        # row format without it, then the cost of the start time separately.
+        raw_no_start = [{k: v for k, v in w.items() if k != "startTimePlanned"} for w in raw]
+        full = await _call("workouts", tp_get_workouts, raw_no_start, "2026-09-30", "2026-10-27")
+        compact = await _call("workouts", tp_get_workouts, raw_no_start, "2026-09-30", "2026-10-27", compact=True)
 
         assert full["count"] == compact["count"] == 46
         assert all("description" not in w for w in compact["workouts"])
@@ -46,6 +49,21 @@ class TestCompactSize:
         # Default output already omits structures, so the saving here is the
         # description text; measured 32.7 KB -> 20.9 KB (-36%) on this fixture.
         assert _size(compact) <= 0.67 * _size(full)
+
+    @pytest.mark.asyncio
+    async def test_planned_start_time_costs_a_bounded_amount_per_row(self):
+        raw = json.loads((FIXTURES / "workouts_28d_v6.json").read_text())
+        raw_no_start = [{k: v for k, v in w.items() if k != "startTimePlanned"} for w in raw]
+        full = await _call("workouts", tp_get_workouts, raw, "2026-09-30", "2026-10-27")
+        compact = await _call("workouts", tp_get_workouts, raw, "2026-09-30", "2026-10-27", compact=True)
+        without = await _call("workouts", tp_get_workouts, raw_no_start, "2026-09-30", "2026-10-27", compact=True)
+
+        # Worst case: all 46 rows carry start_time_planned.
+        assert all("start_time_planned" in w for w in compact["workouts"])
+        assert all("start_time_planned" not in w for w in without["workouts"])
+        # Measured 51 bytes per row; 20.9 KB -> 23.2 KB, still -29% against the full listing.
+        assert _size(compact) - _size(without) <= 60 * 46
+        assert _size(compact) <= 0.73 * _size(full)
 
     @pytest.mark.asyncio
     async def test_metrics_14d_compact_is_at_least_80_percent_smaller(self):

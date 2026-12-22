@@ -75,6 +75,15 @@ class TestSpotChecks:
         assert t.annotations.destructive_hint is False
         assert t.annotations.idempotent_hint is False  # retry duplicates
 
+    def test_update_workout_is_not_idempotent_because_of_append(self):
+        # description_mode="append" adds the text again on a repeat, and the
+        # hint is per tool, so a client must not blind-retry any update.
+        t = self._tool("tp_update_workout")
+        assert "append" in t.input_schema["properties"]["description_mode"]["enum"]
+        assert t.annotations.read_only_hint is False
+        assert t.annotations.destructive_hint is False
+        assert t.annotations.idempotent_hint is False
+
     def test_update_ftp_is_idempotent_write(self):
         t = self._tool("tp_update_ftp")
         assert t.title == "Update FTP"

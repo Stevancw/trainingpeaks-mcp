@@ -793,6 +793,16 @@ def _fmt_workout_detail(d: dict[str, Any]) -> dict[str, Any]:
         "total_sets": snap.get("totalSets"),
         "completed_sets": snap.get("completedSets"),
         "blocks": blocks_out,
+        # Workout-level completion, as TrainingPeaks stores it. A workout can
+        # be Compliant (every set flagged done) and still have none of these:
+        # they are what the apps write when a workout is ticked as done.
+        "completion": {
+            "source": d.get("completionSource"),
+            "structure_source": d.get("structureCompletionSource"),
+            "compliance_source": d.get("complianceSource"),
+            "started_at": d.get("startDateTime"),
+            "completed_at": d.get("completedDateTime"),
+        },
     }
 
 
@@ -802,12 +812,14 @@ def _fmt_workout_detail(d: dict[str, Any]) -> dict[str, Any]:
 _SHAPE_VISIBLE_KEYS = frozenset(
     {
         "blockType",
+        "complianceSource",
         "complianceState",
         "completedTssSource",
         "completionSource",
         "inputFormat",
         "parameter",
         "setOrigin",
+        "structureCompletionSource",
         "workoutType",
     }
 )
@@ -944,6 +956,10 @@ async def tp_get_strength_workout(workout_id: str, raw_shape: bool = False) -> d
         Dict with the workout metadata (date, title, duration, compliance, RPE,
         feel) and `blocks` → `exercises` → `sets`, each set giving prescribed vs
         executed parameter values (Reps, WeightKg, …) and a completion flag.
+        `completion` holds the workout-level completion fields as TrainingPeaks
+        stores them (source, structure_source, compliance_source, started_at,
+        completed_at); all null means the workout itself is not stamped as
+        completed, even when every set is flagged done.
     """
     wid = str(workout_id).strip()
     if not wid:

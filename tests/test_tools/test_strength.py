@@ -333,6 +333,33 @@ class TestDetailHelpers:
         assert ex["video_url"] == "http://v"
         assert ex["sets"][0]["prescribed"] == {"Reps": "10", "WeightLb": "45"}
 
+    def test_fmt_workout_detail_completion_is_all_null_when_only_sets_are_flagged(self):
+        # What tp_update_strength_workout(mark_complete=true) leaves behind today.
+        out = _fmt_workout_detail({"id": "1", "complianceState": "Compliant", "blocks": []})
+        assert out["compliance_state"] == "Compliant"
+        assert out["completion"] == {
+            "source": None, "structure_source": None, "compliance_source": None,
+            "started_at": None, "completed_at": None,
+        }
+
+    def test_fmt_workout_detail_completion_passes_trainingpeaks_values_through(self):
+        out = _fmt_workout_detail(_ticked_doc())
+        assert out["completion"] == {
+            "source": "Manual",
+            "structure_source": None,
+            "compliance_source": None,
+            "started_at": "2026-12-23T17:10:00+01:00",
+            "completed_at": "2026-12-23T17:21:05Z",
+        }
+
+    def test_fmt_workout_detail_adds_only_the_completion_key(self):
+        out = _fmt_workout_detail({"id": "1", "blocks": []})
+        assert set(out) == {
+            "workout_id", "date", "start_time", "title", "workout_type", "instructions",
+            "prescribed_duration_min", "executed_duration_min", "compliance_state", "compliance_percent",
+            "rpe", "feel", "total_sets", "completed_sets", "blocks", "completion",
+        }
+
 
 class TestListAndDetail:
     @pytest.mark.asyncio
@@ -755,6 +782,8 @@ class TestRawShape:
         assert set(shape) == set(_ticked_doc())  # every top-level field name, nothing added
         assert shape["complianceState"] == "Compliant"
         assert shape["completionSource"] == "Manual"
+        with_sources = _raw_shape({"complianceSource": "Structure", "structureCompletionSource": "CompletedAsPlanned"})
+        assert with_sources == {"complianceSource": "Structure", "structureCompletionSource": "CompletedAsPlanned"}
         assert shape["workoutType"] == "StructuredStrength"
         assert shape["completedTss"] is None
         block = shape["blocks"][0]

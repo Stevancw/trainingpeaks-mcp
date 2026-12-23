@@ -12,6 +12,9 @@ license = "MIT"
 authors = [
     { name = "James" }
 ]
+maintainers = [
+    { name = "trainingpeaks-mcp contributors" }
+]
 keywords = ["trainingpeaks", "mcp", "ai", "training", "cycling", "running"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -34,9 +37,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/JamsusMaximus/trainingpeaks-mcp"
-Repository = "https://github.com/JamsusMaximus/trainingpeaks-mcp"
-Issues = "https://github.com/JamsusMaximus/trainingpeaks-mcp/issues"
+Homepage = "https://github.com/trainingpeaks-mcp/trainingpeaks-mcp"
+Repository = "https://github.com/trainingpeaks-mcp/trainingpeaks-mcp"
+Issues = "https://github.com/trainingpeaks-mcp/trainingpeaks-mcp/issues"
+"Original project" = "https://github.com/JamsusMaximus/trainingpeaks-mcp"
 
 [project.optional-dependencies]
 browser = [

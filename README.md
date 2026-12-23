@@ -1,8 +1,6 @@
 # TrainingPeaks MCP Server
 
-<a href="https://glama.ai/mcp/servers/@JamsusMaximus/TrainingPeaks-MCP">
-  <img width="380" height="200" src="https://glama.ai/mcp/servers/@JamsusMaximus/TrainingPeaks-MCP/badge" alt="TrainingPeaks MCP server" />
-</a>
+> **This is a community-maintained fork** of [JamsusMaximus/trainingpeaks-mcp](https://github.com/JamsusMaximus/trainingpeaks-mcp), the original server written by James. The last change there was v3.2.0, in August 2026. This fork is maintained by its contributors so that fixes and features keep landing, and James is welcome to take anything back at any time. It is unofficial and is not affiliated with TrainingPeaks.
 
 Connect TrainingPeaks to Claude and other AI assistants via the Model Context Protocol (MCP). Query workouts, build structured intervals, manage your calendar, track fitness trends, and control your training through natural conversation.
 
@@ -196,7 +194,7 @@ out. The tools' text output is unaffected either way.)*
 If you have [Claude Code](https://claude.ai/code), paste this prompt:
 
 ```
-Set up the TrainingPeaks MCP server from https://github.com/JamsusMaximus/trainingpeaks-mcp - clone it, create a venv, install it, then walk me through getting my TrainingPeaks cookie from my browser and run tp-mcp auth. Finally, add it to my Claude Desktop config.
+Set up the TrainingPeaks MCP server from https://github.com/trainingpeaks-mcp/trainingpeaks-mcp - clone it, create a venv, install it, then walk me through getting my TrainingPeaks cookie from my browser and run tp-mcp auth. Finally, add it to my Claude Desktop config.
 ```
 
 Claude will handle the installation and guide you through authentication step-by-step.
@@ -206,7 +204,7 @@ Claude will handle the installation and guide you through authentication step-by
 #### Step 1: Install
 
 ```bash
-git clone https://github.com/JamsusMaximus/trainingpeaks-mcp.git
+git clone https://github.com/trainingpeaks-mcp/trainingpeaks-mcp.git
 cd trainingpeaks-mcp
 python3 -m venv .venv
 source .venv/bin/activate  # Windows: .venv\Scripts\activate
@@ -464,4 +462,4 @@ a tool is misclassified, and the README tool tables above should gain a row.
 
 ## Licence
 
-MIT
+MIT. The original server is © 2026 James; contributions to this fork are released under the same licence. See [LICENSE](LICENSE).

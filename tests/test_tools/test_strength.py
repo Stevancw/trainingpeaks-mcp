@@ -12,6 +12,7 @@ from tp_mcp.tools.strength import (
     _fmt_workout_detail,
     _input_format,
     _min,
+    _raw_shape,
     _validate_blocks,
     tp_create_strength_workout,
     tp_delete_strength_workout,
@@ -695,3 +696,141 @@ class TestStartTime:
                 r = await tp_update_strength_workout(workout_id="24373159", start_time="")
         assert r["changed"] == ["start_time"]
         assert _posted(http)["prescribedStartTime"] is None
+
+
+# ── raw_shape diagnostics ────────────────────────────────────────────────────
+
+
+def _ticked_doc():
+    """A planned entry with every level flagged complete and a completion stamp."""
+    return {
+        "id": "45547359",
+        "calendarId": TEST_ATHLETE_ID,
+        "workoutType": "StructuredStrength",
+        "title": "Evening calf raises",
+        "prescribedDate": "2026-12-23",
+        "prescribedStartTime": "17:10:00",
+        "instructions": "Slow on the way down.",
+        "complianceState": "Compliant",
+        "compliancePercent": 100,
+        "completionSource": "Manual",
+        "completedDateTime": "2026-12-23T17:21:05Z",
+        "startDateTime": "2026-12-23T17:10:00+01:00",
+        "lastUpdatedAt": "2026-12-23T17:21:06.1234567",
+        "executedDurationInSeconds": 660,
+        "completedTss": None,
+        "snapshot": {"totalBlocks": 1, "completedBlocks": 1, "totalSets": 1, "completedSets": 1},
+        "blocks": [
+            {
+                "id": "b-1",
+                "blockType": "SingleExercise",
+                "title": "Calves",
+                "isComplete": True,
+                "prescriptions": [
+                    {
+                        "id": "p-1",
+                        "isComplete": False,
+                        "coachNotes": "Full range.",
+                        "exercise": {"id": "554", "title": "Elevated Single Leg Calf Raise", "videoUrl": "https://x"},
+                        "sets": [
+                            {
+                                "isComplete": True,
+                                "setOrigin": "Prescribed",
+                                "parameterValues": [
+                                    {"parameter": "RepsPerSide", "prescribedValue": 3, "executedValue": 3},
+                                    {"parameter": "WeightKg", "prescribedValue": 74.5, "executedValue": None},
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+class TestRawShape:
+    def test_names_nulls_flags_and_state_fields_are_kept(self):
+        shape = _raw_shape(_ticked_doc())
+        assert set(shape) == set(_ticked_doc())  # every top-level field name, nothing added
+        assert shape["complianceState"] == "Compliant"
+        assert shape["completionSource"] == "Manual"
+        assert shape["workoutType"] == "StructuredStrength"
+        assert shape["completedTss"] is None
+        block = shape["blocks"][0]
+        assert block["isComplete"] is True
+        assert block["blockType"] == "SingleExercise"
+        prescription = block["prescriptions"][0]
+        assert prescription["isComplete"] is False  # the level mark_complete has to reach
+        a_set = prescription["sets"][0]
+        assert a_set["isComplete"] is True
+        assert a_set["setOrigin"] == "Prescribed"
+        assert a_set["parameterValues"] == [
+            {"parameter": "RepsPerSide", "prescribedValue": "number", "executedValue": "number"},
+            {"parameter": "WeightKg", "prescribedValue": "number", "executedValue": None},
+        ]
+
+    def test_values_are_masked_to_their_kind(self):
+        shape = _raw_shape(_ticked_doc())
+        assert shape["title"] == "text"
+        assert shape["instructions"] == "text"
+        assert shape["id"] == "text"
+        assert shape["calendarId"] == "number"
+        assert shape["compliancePercent"] == "number"
+        assert shape["executedDurationInSeconds"] == "number"
+        assert shape["prescribedDate"] == "date"
+        assert shape["prescribedStartTime"] == "time"
+        assert shape["completedDateTime"] == "datetime (Z)"
+        assert shape["startDateTime"] == "datetime (offset)"
+        assert shape["lastUpdatedAt"] == "datetime (no zone)"
+        assert shape["snapshot"] == {
+            "totalBlocks": "number", "completedBlocks": "number", "totalSets": "number", "completedSets": "number",
+        }
+
+    def test_the_exercise_object_is_reduced_to_its_field_names(self):
+        shape = _raw_shape(_ticked_doc())
+        assert shape["blocks"][0]["prescriptions"][0]["exercise"] == {"fields": ["id", "title", "videoUrl"]}
+
+    def test_nothing_that_was_trained_survives(self):
+        import json
+
+        dumped = json.dumps(_raw_shape(_ticked_doc()))
+        for secret in ("calf", "Calves", "Slow on", "Full range", "74.5", "660", "17:10", "17:21", "2026-12",
+                       "45547359", "554", "https://x", str(TEST_ATHLETE_ID)):
+            assert secret not in dumped, secret
+
+    @pytest.mark.asyncio
+    async def test_default_output_is_unchanged(self):
+        http = _mock_http(200, {"data": _ticked_doc(), "errors": {}})
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                plain = await tp_get_strength_workout(workout_id="45547359")
+                explicit_off = await tp_get_strength_workout(workout_id="45547359", raw_shape=False)
+        assert "raw_shape" not in plain
+        assert plain == explicit_off == _fmt_workout_detail(_ticked_doc())
+
+    @pytest.mark.asyncio
+    async def test_raw_shape_is_added_alongside_the_normal_detail(self):
+        http = _mock_http(200, {"data": _ticked_doc(), "errors": {}})
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                r = await tp_get_strength_workout(workout_id="45547359", raw_shape=True)
+        normal = {k: v for k, v in r.items() if k != "raw_shape"}
+        assert normal == _fmt_workout_detail(_ticked_doc())
+        assert r["raw_shape"] == _raw_shape(_ticked_doc())
+        assert r["raw_shape"]["completedDateTime"] == "datetime (Z)"
+
+    @pytest.mark.asyncio
+    async def test_errors_are_unchanged_with_raw_shape(self):
+        http = _mock_http(404, {"message": "nope"})
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                r = await tp_get_strength_workout(workout_id="999", raw_shape=True)
+        assert r["error_code"] == "NOT_FOUND"
+        assert "raw_shape" not in r

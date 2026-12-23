@@ -796,6 +796,69 @@ def _fmt_workout_detail(d: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# ── Diagnostics: the shape of the raw document, with values masked ──────────
+
+# String fields whose values are states or names, not personal or training data.
+_SHAPE_VISIBLE_KEYS = frozenset(
+    {
+        "blockType",
+        "complianceState",
+        "completedTssSource",
+        "completionSource",
+        "inputFormat",
+        "parameter",
+        "setOrigin",
+        "workoutType",
+    }
+)
+_SHAPE_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+_SHAPE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHAPE_TIME_RE = re.compile(r"^\d{2}:\d{2}(:\d{2})?$")
+_SHAPE_OFFSET_RE = re.compile(r"[+-]\d{2}:?\d{2}$")
+
+
+def _shape_of_string(value: str) -> str:
+    """Name the kind of a string without revealing it."""
+    if _SHAPE_DATETIME_RE.match(value):
+        if value.endswith("Z"):
+            zone = "Z"
+        elif _SHAPE_OFFSET_RE.search(value):
+            zone = "offset"
+        else:
+            zone = "no zone"
+        return f"datetime ({zone})"
+    if _SHAPE_DATE_RE.match(value):
+        return "date"
+    if _SHAPE_TIME_RE.match(value):
+        return "time"
+    return "text"
+
+
+def _raw_shape(value: Any, key: str | None = None) -> Any:
+    """Collapse a raw strength document to its shape, for diagnostics.
+
+    Field names, nulls and true/false flags are kept, and a short list of state
+    fields (`complianceState`, `completionSource`, ...) keep their values. Every
+    other value is replaced by its kind: "number", "text", "date", "time" or
+    "datetime (...)". Nothing that says what was trained or when - titles,
+    notes, reps, weights, durations, timestamps - survives. The `exercise`
+    object is reduced to its field names.
+    """
+    if isinstance(value, dict):
+        if key == "exercise":
+            return {"fields": sorted(value)}
+        return {k: _raw_shape(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_raw_shape(v, key) for v in value]
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value if key in _SHAPE_VISIBLE_KEYS else _shape_of_string(value)
+    if isinstance(value, (int, float)):
+        return "number"
+    return type(value).__name__
+
+
 async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, Any]:
     """List structured strength (gym) workouts on the athlete's calendar in a date range.
 
@@ -866,11 +929,16 @@ async def tp_get_strength_workouts(start_date: str, end_date: str) -> dict[str, 
         }
 
 
-async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
+async def tp_get_strength_workout(workout_id: str, raw_shape: bool = False) -> dict[str, Any]:
     """Get a strength workout's full detail: blocks, exercises, sets, weights.
 
     Args:
         workout_id: The strength workout ID (from tp_get_strength_workouts).
+        raw_shape: Diagnostics. When true, also return `raw_shape`: the field
+            names of the raw TrainingPeaks document with every value masked to
+            its kind, keeping only nulls, true/false flags and state fields.
+            It shows what TrainingPeaks stores (for example which completion
+            fields are set) without any training values.
 
     Returns:
         Dict with the workout metadata (date, title, duration, compliance, RPE,
@@ -901,7 +969,10 @@ async def tp_get_strength_workout(workout_id: str) -> dict[str, Any]:
         d = r.json().get("data") or {}
         if not d:
             return _err("NOT_FOUND", "Strength workout not found.")
-        return _fmt_workout_detail(d)
+        result = _fmt_workout_detail(d)
+        if raw_shape:
+            result["raw_shape"] = _raw_shape(d)
+        return result
 
 
 async def tp_delete_strength_workout(workout_id: str) -> dict[str, Any]:

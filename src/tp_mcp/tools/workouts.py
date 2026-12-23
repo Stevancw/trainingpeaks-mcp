@@ -925,7 +925,11 @@ async def tp_update_workout(
         if params.title is not None:
             existing["title"] = params.title
             changed.append("title")
-        if params.description is not None:
+        # Appending nothing changes nothing: without this an empty or
+        # whitespace-only description would leave trailing blank lines.
+        appends_nothing = description_mode == "append" and not (params.description or "").strip()
+        description_written = params.description is not None and not appends_nothing
+        if description_written:
             existing["description"] = _merge_description(
                 existing.get("description"), params.description, description_mode,
             )
@@ -1004,7 +1008,7 @@ async def tp_update_workout(
         try:
             result.update(
                 _update_report(
-                    existing, put_response.data, changed, structure_sent, params.description is not None,
+                    existing, put_response.data, changed, structure_sent, description_written,
                 )
             )
         except Exception:

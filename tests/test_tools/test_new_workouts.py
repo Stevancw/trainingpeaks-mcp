@@ -1298,6 +1298,30 @@ class TestUpdateDescriptionMode:
         assert payload["title"] == "Renamed"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nothing", ["", "   ", "\n\n", " \t\n "])
+    async def test_appending_nothing_leaves_the_description_untouched(self, nothing):
+        payload = await self._update("Old text.", description=nothing, description_mode="append")
+        assert payload["description"] == "Old text."
+
+    @pytest.mark.asyncio
+    async def test_appending_nothing_does_not_create_a_description(self):
+        payload = await self._update(None, description="  ", description_mode="append")
+        assert "description" not in payload
+
+    @pytest.mark.asyncio
+    async def test_replace_with_empty_text_still_clears_the_description(self):
+        # Default mode is unchanged: an empty description replaces the text.
+        payload = await self._update("Old text.", description="")
+        assert payload["description"] == ""
+
+    @pytest.mark.asyncio
+    async def test_a_repeated_append_adds_the_text_again(self):
+        # Documents why the tool is not marked idempotent.
+        first = await self._update("Old text.", description="New.", description_mode="append")
+        second = await self._update(first["description"], description="New.", description_mode="append")
+        assert second["description"] == "Old text.\n\nNew.\n\nNew."
+
+    @pytest.mark.asyncio
     async def test_invalid_mode_is_rejected_before_any_api_call(self):
         with patch("tp_mcp.tools.workouts.TPClient") as mock_client:
             result = await tp_update_workout(workout_id="1001", description="x", description_mode="prepend")
@@ -1410,6 +1434,13 @@ class TestUpdateChangeReport:
         result, payload = await self._update({"workoutId": 1001}, date="2026-03-03")
         assert result["changed"] == ["date"]
         assert "startTimePlanned" not in payload
+
+    @pytest.mark.asyncio
+    async def test_appending_nothing_is_not_reported_as_a_change_and_does_not_warn(self):
+        result, payload = await self._update(self._planned_run(), description="  ", description_mode="append")
+        assert result["changed"] == []
+        assert "warnings" not in result
+        assert payload["description"] == self._planned_run()["description"]
 
     # --- structure --------------------------------------------------------------------
 

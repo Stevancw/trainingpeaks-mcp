@@ -136,7 +136,7 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | `tp_create_strength_workout` | Create a structured strength/gym workout (blocks of exercises with sets and parameters; optional `start_time` HH:MM sets the calendar start time and same-day ordering) |
 | `tp_get_strength_summary` | Get a strength workout's compliance summary (blocks/prescriptions/sets completed) |
 | `tp_get_strength_workouts` | List strength/gym workouts in a date range (they don't appear in `tp_get_workouts`) |
-| `tp_get_strength_workout` | Get a strength workout's full detail: blocks, exercises, sets, prescribed vs executed weights |
+| `tp_get_strength_workout` | Get a strength workout's full detail: blocks, exercises, sets, prescribed vs executed weights; `raw_shape: true` adds a masked dump of the raw field names for diagnostics |
 | `tp_update_strength_workout` | Update a strength workout in place (replace/append blocks, retitle, set `start_time`, mark complete) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
 | `tp_delete_strength_workout` | Delete a strength workout by ID |
 

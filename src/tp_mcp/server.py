@@ -1392,11 +1392,26 @@ TOOLS = [
         description=(
             "Get a strength workout's full detail by ID: blocks, exercises, and "
             "sets with prescribed vs executed values (Reps, WeightKg, …), plus "
-            "RPE, feel and compliance. Get IDs from tp_get_strength_workouts."
+            "RPE, feel and compliance. Get IDs from tp_get_strength_workouts. "
+            "raw_shape=true adds a masked dump of the raw field names, for "
+            "diagnosing what TrainingPeaks stores."
         ),
         input_schema={
             "type": "object",
-            "properties": {"workout_id": {"type": "string", "description": "Strength workout ID."}},
+            "properties": {
+                "workout_id": {"type": "string", "description": "Strength workout ID."},
+                "raw_shape": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Diagnostics. Also return raw_shape: the raw TrainingPeaks "
+                        "document's field names with every value masked to its kind "
+                        "(number, text, date, time, datetime), keeping only nulls, "
+                        "true/false flags and state fields such as complianceState "
+                        "and completionSource. No training values."
+                    ),
+                },
+            },
             "required": ["workout_id"],
         },
     ),
@@ -1861,7 +1876,9 @@ async def _h_get_strength_workouts(args):
 
 @_handler("tp_get_strength_workout")
 async def _h_get_strength_workout(args):
-    return await tp_get_strength_workout(workout_id=args["workout_id"])
+    return await tp_get_strength_workout(
+        workout_id=args["workout_id"], raw_shape=bool(args.get("raw_shape", False)),
+    )
 
 @_handler("tp_update_strength_workout")
 async def _h_update_strength(args):

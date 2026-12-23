@@ -157,6 +157,25 @@ class TestListTools:
         assert "date only" in create.input_schema["properties"]["date"]["description"]
 
     @pytest.mark.asyncio
+    async def test_strength_workout_raw_shape_is_advertised_and_optional(self):
+        tools = await list_tools()
+        t = next(t for t in tools if t.name == "tp_get_strength_workout")
+        props = t.input_schema["properties"]
+        assert props["raw_shape"]["type"] == "boolean"
+        assert props["raw_shape"]["default"] is False
+        assert "raw_shape" not in t.input_schema["required"]
+        assert "No training values" in props["raw_shape"]["description"]
+        assert "raw_shape" in t.description
+
+    @pytest.mark.asyncio
+    async def test_strength_workout_raw_shape_reaches_the_tool(self):
+        with patch("tp_mcp.server.tp_get_strength_workout", new=AsyncMock(return_value={"ok": True})) as tool:
+            await call_tool("tp_get_strength_workout", {"workout_id": "1", "raw_shape": True})
+            await call_tool("tp_get_strength_workout", {"workout_id": "2"})
+        assert tool.await_args_list[0].kwargs == {"workout_id": "1", "raw_shape": True}
+        assert tool.await_args_list[1].kwargs == {"workout_id": "2", "raw_shape": False}
+
+    @pytest.mark.asyncio
     async def test_compact_flag_is_advertised_and_optional(self):
         tools = await list_tools()
         for name in ("tp_get_workouts", "tp_get_metrics"):

@@ -1395,6 +1395,9 @@ TOOLS = [
             "Get a strength workout's full detail by ID: blocks, exercises, and "
             "sets with prescribed vs executed values (Reps, WeightKg, …), plus "
             "RPE, feel and compliance. Get IDs from tp_get_strength_workouts. "
+            "`completion` holds the workout-level completion fields (source, "
+            "started_at, completed_at ...): all null means the workout is not "
+            "stamped as completed even if every set is done. "
             "raw_shape=true adds a masked dump of the raw field names, for "
             "diagnosing what TrainingPeaks stores."
         ),

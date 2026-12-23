@@ -218,6 +218,7 @@ class TestListTools:
         assert props["description_mode"]["default"] == "replace"
         assert "description_mode" not in uw.input_schema["required"]
         assert "append" in uw.description
+        assert "before retrying" in uw.description  # a repeated append duplicates text
 
     @pytest.mark.asyncio
     async def test_update_workout_schema_includes_structured_workout(self):

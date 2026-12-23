@@ -43,11 +43,29 @@ Update semantics (probed 2026-08-02, live API):
     This is why editing a device-synced workout must never be done as
     delete-then-recreate: the exercise detail is reconstructible, the HR-derived
     training load is not.
-  • Completion is flagged with `isComplete` (on blocks, prescriptions AND sets) —
-    NOT `completed`, which the server accepts with a 200 and silently ignores,
-    leaving `complianceState: "NoCompletion"`. Set `isComplete` at all three
-    levels plus each parameter's `executedValue`, and the server recomputes
-    compliance correctly (`Compliant` / 100%).
+  • Sets and blocks are flagged with `isComplete` — NOT `completed`, which the
+    server accepts with a 200 and silently ignores, leaving
+    `complianceState: "NoCompletion"`. Set `isComplete` on each block and set
+    plus each parameter's `executedValue`, and the server recomputes compliance
+    correctly (`Compliant` / 100%). Prescriptions carry no `isComplete` key at
+    all, not even on a workout ticked in the TrainingPeaks app (checked
+    2026-12-23 on three live workouts).
+  • COMPLIANT IS NOT COMPLETED. Compliance is computed from the set flags. The
+    workout itself counts as completed only when it carries a workout-level
+    stamp. Ticking a workout in the TrainingPeaks app writes (observed
+    2026-12-23): `completionSource` and `structureCompletionSource` both
+    "CompletedAsPlanned"; `startDateTime` and `completedDateTime` set to the
+    same value, the moment of the tick, as "YYYY-MM-DDTHH:MM:SS" with no zone;
+    and `executedDurationInSeconds` 0 on a workout with no prescribed duration.
+    Without that stamp the apps show a workout dated TODAY as not done even
+    though it reads back Compliant; past days are drawn from compliance alone,
+    so the same workout shows as done from the next day. `mark_complete`
+    therefore writes the stamp too, for a workout dated today and only when
+    none is there already (a device-synced workout keeps its own; a workout
+    dated another day is left alone). Not yet known: whether the app's
+    stamp is the athlete's local time or UTC (the observation was made at
+    UTC+0); and what the app writes for `executedDurationInSeconds` when a
+    duration is prescribed (the prescribed value is assumed here).
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -59,6 +77,7 @@ import json
 import logging
 import re
 import uuid
+from datetime import datetime
 from functools import lru_cache
 from typing import Any
 
@@ -503,6 +522,43 @@ def _mark_complete(blocks: list[dict[str, Any]]) -> None:
                         pv["executedValue"] = pv.get("prescribedValue")
 
 
+_COMPLETED_AS_PLANNED = "CompletedAsPlanned"
+
+
+def _stamp_completion(doc: dict[str, Any], now: datetime | None = None) -> str:
+    """Stamp the workout itself as completed, the way the TrainingPeaks apps do.
+
+    In-place. Flagging every set complete makes a workout Compliant, but the
+    apps only show a workout dated today as done when it also carries this
+    workout-level stamp (see the module notes).
+
+    The stamp is written only when it is needed and safe:
+      - a workout that already has a completion time or source - a
+        device-synced one, or one ticked in the app - is left exactly as it is;
+      - a workout dated any day other than today (by this machine's clock) is
+        left as it is. A past day already shows as done from compliance alone,
+        and a completion time on a different day from the workout's own date
+        is something the app has not been seen to write.
+
+    Returns "written", "already_completed" or "other_day".
+    """
+    if doc.get("completedDateTime") is not None or doc.get("completionSource") is not None:
+        return "already_completed"
+    moment = (now or datetime.now()).replace(microsecond=0, tzinfo=None)
+    if str(doc.get("prescribedDate") or "")[:10] != moment.date().isoformat():
+        return "other_day"
+    stamp = moment.isoformat()
+    doc["completionSource"] = _COMPLETED_AS_PLANNED
+    if doc.get("structureCompletionSource") is None:
+        doc["structureCompletionSource"] = _COMPLETED_AS_PLANNED
+    if doc.get("startDateTime") is None:
+        doc["startDateTime"] = stamp
+    doc["completedDateTime"] = stamp
+    if doc.get("executedDurationInSeconds") is None:
+        doc["executedDurationInSeconds"] = doc.get("prescribedDurationInSeconds") or 0
+    return "written"
+
+
 async def tp_update_strength_workout(
     workout_id: str,
     blocks: list[dict[str, Any]] | None = None,
@@ -533,8 +589,14 @@ async def tp_update_strength_workout(
             adds them after the existing blocks.
         mark_complete: Mark every set complete and copy prescribed values into
             executed ones, so the workout reports real volume and compliance.
-            Use when logging a session already performed. Existing executed
-            values are left untouched.
+            If the workout is dated today, also stamp the workout itself as
+            completed the way the TrainingPeaks apps do when a workout is
+            ticked, so it shows as done on the day. A workout dated another
+            day is not stamped (a past day already shows as done), and an
+            existing completion stamp is never changed. The result's
+            `completion_stamp` says which: "written", "other_day" or
+            "already_completed". Use when logging a session already
+            performed. Existing executed values are left untouched.
         dry_run: Validate and build the update, report what would change, but
             send nothing.
         start_time: Optional new planned start time of day, "HH:MM" or
@@ -620,14 +682,18 @@ async def tp_update_strength_workout(
                 if start_time is not None:
                     doc["prescribedStartTime"] = start_time_norm
                     changed.append("start_time")
+                completion_stamp: str | None = None
                 if mark_complete:
                     _mark_complete(doc.get("blocks") or [])
                     changed.append("mark_complete")
+                    completion_stamp = _stamp_completion(doc)
+                    if completion_stamp == "written":
+                        changed.append("completion stamp")
 
                 doc["snapshot"] = _recount(doc.get("blocks") or [])
 
                 if dry_run:
-                    return {
+                    preview: dict[str, Any] = {
                         "workout_id": wid,
                         "dry_run": True,
                         "changed": changed,
@@ -636,6 +702,9 @@ async def tp_update_strength_workout(
                         "blocks_before": before.get("totalBlocks"),
                         "blocks_after": doc["snapshot"]["totalBlocks"],
                     }
+                    if completion_stamp is not None:
+                        preview["completion_stamp"] = completion_stamp
+                    return preview
 
                 r = await h.post(
                     f"{STRENGTH_API_BASE}/rx/activity/v1/workouts/save",
@@ -670,6 +739,8 @@ async def tp_update_strength_workout(
             "sets_after": snap.get("totalSets"),
             "completed_sets": snap.get("completedSets"),
         }
+        if completion_stamp is not None:
+            result["completion_stamp"] = completion_stamp
         # The upsert must edit in place; a different id means a duplicate was
         # created and the caller needs to know immediately.
         if returned != wid:

@@ -157,6 +157,16 @@ class TestListTools:
         assert "date only" in create.input_schema["properties"]["date"]["description"]
 
     @pytest.mark.asyncio
+    async def test_mark_complete_description_says_it_stamps_the_workout(self):
+        tools = await list_tools()
+        t = next(t for t in tools if t.name == "tp_update_strength_workout")
+        text = t.input_schema["properties"]["mark_complete"]["description"]
+        assert "dated today" in text and "stamp the workout" in text
+        assert "another day is not stamped" in text
+        assert "left untouched" in text  # a device-synced stamp is kept
+        assert "completion_stamp" in text
+
+    @pytest.mark.asyncio
     async def test_strength_workout_raw_shape_is_advertised_and_optional(self):
         tools = await list_tools()
         t = next(t for t in tools if t.name == "tp_get_strength_workout")

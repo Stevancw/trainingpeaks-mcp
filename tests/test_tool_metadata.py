@@ -87,7 +87,7 @@ class TestSpotChecks:
         assert t.annotations.idempotent_hint is False  # retry duplicates
 
     def test_update_workout_is_not_idempotent_because_of_append(self):
-        # description_mode="append" adds the text again on a repeat, and the
+        # description_mode="append" can add the text again on a repeat, and the
         # hint is per tool, so a client must not blind-retry any update.
         t = self._tool("tp_update_workout")
         assert "append" in t.input_schema["properties"]["description_mode"]["enum"]

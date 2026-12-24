@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from datetime import date as date_type
 from datetime import datetime as datetime_type
 from typing import Any, Literal, NamedTuple
@@ -552,12 +553,29 @@ def _merge_description(current: Any, new: str, mode: str) -> str:
 
     ``append`` joins the two with a blank line; if there is no existing text
     (or it is only whitespace) the result is just ``new``.
+
+    Two cases avoid storing the same text twice:
+      - ``new`` opens with the whole current text (an LLM client quoting it back
+        plus its addition): only the remainder is added;
+      - the current text already ends with ``new`` as its closing paragraph(s),
+        as a retry finds when the first response was lost: nothing changes.
     """
     if mode != "append":
         return new
-    base = current.rstrip() if isinstance(current, str) else ""
+    existing = current if isinstance(current, str) else ""
+    base = existing.rstrip()
     if not base:
         return new
+    # Word by word, so re-wrapped lines and CRLF do not matter.
+    base_words = base.split()
+    words = list(re.finditer(r"\S+", new))
+    if [w.group() for w in words[:len(base_words)]] == base_words:
+        rest = new[words[len(base_words) - 1].end():]
+        return base + rest if rest.strip() else existing
+    # The leading blank line makes this match whole paragraphs only.
+    tail = "\n\n" + "\n".join(new.strip().splitlines())
+    if ("\n\n" + "\n".join(base.splitlines())).endswith(tail):
+        return existing
     return f"{base}\n\n{new}"
 
 
@@ -591,7 +609,9 @@ async def tp_update_workout(
     ``description_mode`` controls how ``description`` is applied: ``"replace"``
     (default) overwrites the existing text; ``"append"`` adds the new text
     after the existing description, separated by a blank line. It has no
-    effect when ``description`` is not given.
+    effect when ``description`` is not given. Text the description already ends
+    with is not added again, and existing text quoted at the start of the new
+    text is not duplicated.
 
     Returns:
         Dict with updated workout details or error.

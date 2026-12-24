@@ -281,9 +281,10 @@ TOOLS = [
             "interval structure format as tp_create_workout plus an optional native "
             "structured_workout payload, then fetches existing, merges, and saves. "
             "description replaces the existing text by default; set "
-            "description_mode='append' to add to it instead. A repeated append "
-            "adds the text again, so after a failed or timed-out call read the "
-            "workout before retrying."
+            "description_mode='append' to add to it instead: send only the new "
+            "text. Text the description already ends with is not added twice, but a "
+            "later repeat is, so after a failed or timed-out call read the workout "
+            "before retrying."
         ),
         input_schema={
             "type": "object",

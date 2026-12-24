@@ -1226,11 +1226,58 @@ class TestUpdateDescriptionMode:
         assert payload["description"] == ""
 
     @pytest.mark.asyncio
-    async def test_a_repeated_append_adds_the_text_again(self):
-        # Documents why the tool is not marked idempotent.
+    async def test_an_immediately_repeated_append_changes_nothing(self):
         first = await self._update("Old text.", description="New.", description_mode="append")
         second = await self._update(first["description"], description="New.", description_mode="append")
-        assert second["description"] == "Old text.\n\nNew.\n\nNew."
+        assert second["description"] == "Old text.\n\nNew."
+
+    @pytest.mark.asyncio
+    async def test_a_late_repeat_still_adds_the_text_again(self):
+        # Documents why the tool is still not marked idempotent.
+        payload = await self._update("Old.\n\nNew.\n\nLater.", description="New.", description_mode="append")
+        assert payload["description"] == "Old.\n\nNew.\n\nLater.\n\nNew."
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("saved", [
+        "Old text.\n\nLine 1\nLine 2",
+        "Old text.\r\n\r\nLine 1\r\nLine 2\r\n",
+        "Line 1\nLine 2",
+    ])
+    async def test_repeating_the_closing_paragraph_changes_nothing(self, saved):
+        payload = await self._update(saved, description="Line 1\nLine 2\n", description_mode="append")
+        assert payload["description"] == saved
+
+    @pytest.mark.asyncio
+    async def test_repeating_several_closing_paragraphs_changes_nothing(self):
+        payload = await self._update("Old.\n\nA\n\nB", description="A\n\nB", description_mode="append")
+        assert payload["description"] == "Old.\n\nA\n\nB"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("quoted", ["Warm up.\n\n5x1 km\nEasy", "Warm up. 5x1 km Easy"])
+    async def test_quoted_old_text_is_not_added_twice(self, quoted):
+        # Seen from a live LLM client: append with the old text plus the addition.
+        payload = await self._update(
+            "Warm up.\r\n\r\n5x1 km\r\nEasy\r\n",
+            description=f"{quoted}\n\nOn a track.",
+            description_mode="append",
+        )
+        assert payload["description"] == "Warm up.\r\n\r\n5x1 km\r\nEasy\n\nOn a track."
+
+    @pytest.mark.asyncio
+    async def test_appending_only_the_quoted_old_text_changes_nothing(self):
+        payload = await self._update("Warm up.\n\nEasy\n", description="Warm up. Easy\n", description_mode="append")
+        assert payload["description"] == "Warm up.\n\nEasy\n"
+
+    @pytest.mark.asyncio
+    async def test_a_partial_word_is_not_a_quote(self):
+        payload = await self._update("Run", description="Running shoes", description_mode="append")
+        assert payload["description"] == "Run\n\nRunning shoes"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing", ["Run 15 km", "Warm up\n5 km", "5 km\n\nCool down"])
+    async def test_text_that_only_looks_repeated_is_added(self, existing):
+        payload = await self._update(existing, description="5 km", description_mode="append")
+        assert payload["description"] == f"{existing}\n\n5 km"
 
     @pytest.mark.asyncio
     async def test_invalid_mode_is_rejected_before_any_api_call(self):

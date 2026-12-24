@@ -165,6 +165,7 @@ class TestListTools:
         assert "another day is not stamped" in text
         assert "left untouched" in text  # a device-synced stamp is kept
         assert "completion_stamp" in text
+        assert "machine running the server" in text and "TZ" in text  # whose "today"
 
     @pytest.mark.asyncio
     async def test_strength_workout_raw_shape_is_advertised_and_optional(self):
@@ -228,7 +229,7 @@ class TestListTools:
         assert props["description_mode"]["default"] == "replace"
         assert "description_mode" not in uw.input_schema["required"]
         assert "append" in uw.description
-        assert "before retrying" in uw.description  # a repeated append duplicates text
+        assert "before retrying" in uw.description  # a late repeat duplicates text
 
     @pytest.mark.asyncio
     async def test_update_workout_schema_includes_structured_workout(self):

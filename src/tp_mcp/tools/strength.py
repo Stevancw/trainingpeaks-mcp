@@ -66,6 +66,11 @@ Update semantics (probed 2026-08-02, live API):
     stamp is the athlete's local time or UTC (the observation was made at
     UTC+0); and what the app writes for `executedDurationInSeconds` when a
     duration is prescribed (the prescribed value is assumed here).
+    "Today" and the stamp both come from this machine's clock. Where the
+    server runs in another time zone from the athlete (a container on UTC,
+    say), the date test can be a day out near midnight and the stamp is off
+    by the difference: set TZ. A time zone or a completion time supplied by
+    the caller would remove that dependence.
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -595,8 +600,11 @@ async def tp_update_strength_workout(
             day is not stamped (a past day already shows as done), and an
             existing completion stamp is never changed. The result's
             `completion_stamp` says which: "written", "other_day" or
-            "already_completed". Use when logging a session already
-            performed. Existing executed values are left untouched.
+            "already_completed". "Today" is the date on the machine running
+            the server and the stamp is its clock time, so a server in a
+            container on UTC should have TZ set to the athlete's time zone.
+            Use when logging a session already performed. Existing executed
+            values are left untouched.
         dry_run: Validate and build the update, report what would change, but
             send nothing.
         start_time: Optional new planned start time of day, "HH:MM" or

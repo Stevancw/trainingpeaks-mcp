@@ -1548,9 +1548,9 @@ _DESTRUCTIVE_TOOLS = {
 
 # Writes that append or create: repeating the call duplicates data. Updates,
 # sets, deletes and membership changes converge on the same state and are
-# therefore idempotent. The exception is tp_update_workout: with
-# description_mode="append" a repeated call adds the text again, and the hint
-# is per tool, so the whole tool is listed.
+# therefore idempotent. The exception is updates with an append mode: a repeat
+# can add the same data again, and the hint is per tool, so the whole tool is
+# listed. test_tool_metadata.py finds these from the schemas.
 _NON_IDEMPOTENT_WRITES = {
     "tp_add_note_comment",
     "tp_add_workout_comment",
@@ -1568,6 +1568,7 @@ _NON_IDEMPOTENT_WRITES = {
     "tp_create_zones",
     "tp_log_metrics",
     "tp_schedule_library_workout",
+    "tp_update_strength_workout",
     "tp_update_workout",
     "tp_upload_workout_file",
 }

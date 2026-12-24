@@ -49,6 +49,17 @@ class TestReadWriteClassification:
         stale = (_DESTRUCTIVE_TOOLS | _NON_IDEMPOTENT_WRITES) - names
         assert not stale, f"Exception sets name tools that no longer exist: {stale}"
 
+    def test_tools_with_an_append_option_are_not_idempotent(self):
+        """Found from the schemas, so a new append option cannot be forgotten."""
+        appending = {
+            t.name
+            for t in TOOLS
+            if any("append" in (p.get("enum") or []) for p in t.input_schema["properties"].values())
+        }
+        assert appending >= {"tp_update_workout", "tp_update_strength_workout"}  # the search works
+        bad = sorted(t.name for t in TOOLS if t.name in appending and t.annotations.idempotent_hint)
+        assert not bad, f"Tools with an append option marked idempotent: {bad}. {_HELP}"
+
 
 class TestSpotChecks:
     """Hand-written expectations, independent of the derivation rules."""

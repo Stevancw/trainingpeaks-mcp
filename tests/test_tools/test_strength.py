@@ -1,5 +1,7 @@
 """Tests for structured strength workout tools."""
 
+import re
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -11,6 +13,7 @@ from tp_mcp.tools.strength import (
     _fmt_workout_detail,
     _input_format,
     _min,
+    _stamp_completion,
     _validate_blocks,
     tp_create_strength_workout,
     tp_delete_strength_workout,
@@ -621,3 +624,183 @@ class TestUpdateStrength:
         r = await self._run(http, workout_id="24373159", blocks=_BLOCKS)
         assert r["error_code"] == "API_ERROR"
         assert "bad" in r["message"]
+
+
+# ── mark_complete stamps the workout as completed ────────────────────────────
+
+
+def _planned_doc(**extra):
+    """A planned entry with no device data and no completion stamp."""
+    doc = {
+        "id": "46088866",
+        "calendarId": TEST_ATHLETE_ID,
+        "workoutType": "StructuredStrength",
+        "title": "Calves",
+        "prescribedDate": "2026-12-23",
+        "prescribedStartTime": "17:10:00",
+        "prescribedDurationInSeconds": None,
+        "instructions": None,
+        "complianceSource": "Structure",
+        "completionSource": None,
+        "structureCompletionSource": None,
+        "startDateTime": None,
+        "completedDateTime": None,
+        "executedDurationInSeconds": None,
+        "blocks": [{
+            "id": "b", "blockType": "SingleExercise",
+            "prescriptions": [{"id": "p", "sets": [{
+                "id": "s", "setOrigin": "Prescribed",
+                "parameterValues": [{"parameter": "RepsPerSide", "prescribedValue": "3", "executedValue": None}],
+            }]}],
+        }],
+        "snapshot": {"totalBlocks": 1, "completedBlocks": 0, "totalSets": 1, "completedSets": 0},
+    }
+    doc.update(extra)
+    return doc
+
+
+class TestCompletionStamp:
+    NOW = datetime(2026, 12, 23, 17, 21, 5, 987654)  # the day _planned_doc() is dated
+
+    def test_stamp_matches_what_the_app_writes_on_a_tick(self):
+        doc = _planned_doc()
+        assert _stamp_completion(doc, now=self.NOW) == "written"
+        assert doc["completionSource"] == "CompletedAsPlanned"
+        assert doc["structureCompletionSource"] == "CompletedAsPlanned"
+        assert doc["startDateTime"] == "2026-12-23T17:21:05"  # no zone, no fraction
+        assert doc["completedDateTime"] == doc["startDateTime"]
+        assert doc["executedDurationInSeconds"] == 0
+        assert doc["complianceSource"] == "Structure"  # already right; untouched
+
+    def test_stamp_copies_a_prescribed_duration(self):
+        doc = _planned_doc(prescribedDurationInSeconds=1500)
+        _stamp_completion(doc, now=self.NOW)
+        assert doc["executedDurationInSeconds"] == 1500
+
+    def test_stamp_drops_any_zone_from_the_clock_it_is_given(self):
+        from datetime import timedelta, timezone
+
+        doc = _planned_doc()
+        _stamp_completion(doc, now=datetime(2026, 12, 23, 17, 21, 5, tzinfo=timezone(timedelta(hours=2))))
+        assert doc["completedDateTime"] == "2026-12-23T17:21:05"
+
+    def test_a_device_synced_workout_keeps_its_own_stamp(self):
+        doc = _garmin_doc()
+        before = dict(doc)
+        assert _stamp_completion(doc, now=datetime(2026, 8, 2, 21, 0, 0)) == "already_completed"
+        assert doc == before
+
+    @pytest.mark.parametrize("existing", [
+        {"completedDateTime": "2026-12-23T09:00:00"},
+        {"completionSource": "CompletedAsPlanned"},
+    ])
+    def test_an_existing_stamp_is_never_overwritten(self, existing):
+        doc = _planned_doc(**existing)
+        before = dict(doc)
+        assert _stamp_completion(doc, now=self.NOW) == "already_completed"
+        assert doc == before
+
+    @pytest.mark.parametrize("now", [
+        datetime(2026, 12, 24, 6, 45, 0),    # the morning after: the usual retrospective mark
+        datetime(2026, 12, 24, 0, 5, 0),     # just after midnight, for the evening before
+        datetime(2026, 12, 22, 23, 55, 0),   # the day before the workout's date
+        datetime(2027, 1, 23, 17, 21, 5),    # same day of the month, another month
+    ])
+    def test_a_workout_dated_another_day_is_left_exactly_as_it_is(self, now):
+        doc = _planned_doc()
+        before = dict(doc)
+        assert _stamp_completion(doc, now=now) == "other_day"
+        assert doc == before
+
+    @pytest.mark.parametrize("prescribed", [None, "", "not-a-date"])
+    def test_a_workout_without_a_usable_date_is_not_stamped(self, prescribed):
+        doc = _planned_doc(prescribedDate=prescribed)
+        assert _stamp_completion(doc, now=self.NOW) == "other_day"
+        assert doc["completedDateTime"] is None
+
+    def test_a_date_with_a_time_part_still_counts_as_today(self):
+        doc = _planned_doc(prescribedDate="2026-12-23T00:00:00")
+        assert _stamp_completion(doc, now=self.NOW) == "written"
+
+    def test_default_clock_gives_the_expected_format(self):
+        doc = _planned_doc(prescribedDate=datetime.now().date().isoformat())
+        assert _stamp_completion(doc) == "written"
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", doc["completedDateTime"])
+
+    async def _run(self, http, **kwargs):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                return await tp_update_strength_workout(**kwargs)
+
+    def _today_doc(self, **extra):
+        return _planned_doc(prescribedDate=datetime.now().date().isoformat(), **extra)
+
+    @pytest.mark.asyncio
+    async def test_mark_complete_on_an_entry_dated_today_sends_the_stamp(self):
+        http = _mock_get_then_post(self._today_doc())
+        r = await self._run(http, workout_id="46088866", mark_complete=True)
+        body = _posted(http)
+        assert body["completionSource"] == "CompletedAsPlanned"
+        assert body["structureCompletionSource"] == "CompletedAsPlanned"
+        assert body["startDateTime"] == body["completedDateTime"]
+        assert body["completedDateTime"].startswith(body["prescribedDate"] + "T")
+        assert body["executedDurationInSeconds"] == 0
+        # The sets are still flagged as before.
+        a_set = body["blocks"][0]["prescriptions"][0]["sets"][0]
+        assert a_set["isComplete"] is True
+        assert a_set["parameterValues"][0]["executedValue"] == "3"
+        assert "isComplete" not in body["blocks"][0]["prescriptions"][0]  # the apps set none there
+        assert r["changed"] == ["mark_complete", "completion stamp"]
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_mark_complete_on_a_past_day_entry_sets_flags_but_no_stamp(self):
+        http = _mock_get_then_post(_planned_doc(prescribedDate="2020-01-01"))
+        r = await self._run(http, workout_id="46088866", mark_complete=True)
+        body = _posted(http)
+        for key in ("completionSource", "structureCompletionSource", "startDateTime",
+                    "completedDateTime", "executedDurationInSeconds"):
+            assert body[key] is None, key
+        assert body["blocks"][0]["prescriptions"][0]["sets"][0]["isComplete"] is True
+        assert r["changed"] == ["mark_complete"]
+        assert r["completion_stamp"] == "other_day"
+
+    @pytest.mark.asyncio
+    async def test_mark_complete_on_a_device_synced_workout_sends_no_new_stamp(self):
+        http = _mock_get_then_post(_garmin_doc())
+        r = await self._run(http, workout_id="24373159", blocks=_BLOCKS, mark_complete=True)
+        body = _posted(http)
+        assert body["completionSource"] == "DeviceFile"
+        assert body["startDateTime"] == "2026-08-02T18:48:10"
+        assert body["completedDateTime"] == "2026-08-02T19:40:34"
+        assert body["executedDurationInSeconds"] == 3144
+        assert "structureCompletionSource" not in body
+        assert "completion stamp" not in r["changed"]
+        assert r["completion_stamp"] == "already_completed"
+
+    @pytest.mark.asyncio
+    async def test_without_mark_complete_nothing_is_stamped_or_reported(self):
+        http = _mock_get_then_post(self._today_doc())
+        r = await self._run(http, workout_id="46088866", title="Renamed")
+        body = _posted(http)
+        for key in ("completionSource", "structureCompletionSource", "startDateTime",
+                    "completedDateTime", "executedDurationInSeconds"):
+            assert body[key] is None, key
+        assert r["changed"] == ["title"]
+        assert "completion_stamp" not in r
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dated,expected_changed,expected_stamp", [
+        ("today", ["mark_complete", "completion stamp"], "written"),
+        ("2020-01-01", ["mark_complete"], "other_day"),
+    ])
+    async def test_dry_run_says_what_it_would_do_and_writes_nothing(self, dated, expected_changed, expected_stamp):
+        doc = self._today_doc() if dated == "today" else _planned_doc(prescribedDate=dated)
+        http = _mock_get_then_post(doc)
+        r = await self._run(http, workout_id="46088866", mark_complete=True, dry_run=True)
+        assert r["dry_run"] is True
+        assert r["changed"] == expected_changed
+        assert r["completion_stamp"] == expected_stamp
+        http.post.assert_not_called()

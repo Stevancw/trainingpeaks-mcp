@@ -1371,8 +1371,14 @@ TOOLS = [
                     "type": "boolean",
                     "description": (
                         "Mark every set complete and copy prescribed values into executed "
-                        "ones, so the workout reports real volume. Use when logging a "
-                        "session already performed."
+                        "ones, so the workout reports real volume. If the workout is dated "
+                        "today, also stamp the workout itself as completed (as the "
+                        "TrainingPeaks apps do on a tick) so it shows as done on the day; a "
+                        "workout dated another day is not stamped, and an existing "
+                        "completion stamp is left untouched. The result's completion_stamp "
+                        "says which. 'Today' is the date on the machine running the server "
+                        "and the stamp is its clock time, so in a container on UTC set TZ "
+                        "to your own time zone. Use when logging a session already performed."
                     ),
                 },
                 "dry_run": {

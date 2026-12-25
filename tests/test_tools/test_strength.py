@@ -1245,7 +1245,8 @@ class TestCompletionStamp:
 
     @pytest.mark.parametrize("existing", [
         {"completedDateTime": "2026-12-23T09:00:00"},
-        {"completionSource": "CompletedAsPlanned"},
+        {"completedDateTime": "2026-12-23T09:00:00", "completionSource": "CompletedAsPlanned"},
+        {"completionSource": "DeviceFile"},  # not a hand-made source: left alone even with no time
     ])
     def test_an_existing_stamp_is_never_overwritten(self, existing):
         doc = _planned_doc(**existing)
@@ -2408,3 +2409,73 @@ class TestCompletionEdits:
         assert r["completion_stamp"] == "replaced"
         assert r["completed_at"] == "2020-01-01T15:00:00"
         http.post.assert_not_called()
+
+
+# ── a cleared stamp: TrainingPeaks keeps the sources, drops the times ────────
+
+
+def _cleared_doc(source="CompletedAsPlanned", **extra):
+    """What a workout looks like after clear_completion (observed 2026-12-25)."""
+    return _planned_doc(
+        prescribedDate="2020-01-01", completionSource=source, structureCompletionSource=source, **extra)
+
+
+class TestAfterAClear:
+    async def _run(self, http, **kwargs):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                return await tp_update_strength_workout(**kwargs)
+
+    def test_a_source_left_behind_does_not_make_a_workout_completed(self):
+        doc = _cleared_doc()
+        assert _stamp_completion(doc, now=datetime(2020, 1, 2, 6, 45, 0)) == "written"
+        assert doc["completedDateTime"] == "2020-01-01T17:10:00"
+
+    @pytest.mark.asyncio
+    async def test_a_mark_after_a_clear_writes_the_time_again(self):
+        http = _mock_get_then_post(_cleared_doc())
+        r = await self._run(http, workout_id="46088866", mark_complete=True, completed_at="16:00")
+        body = _posted(http)
+        assert body["startDateTime"] == body["completedDateTime"] == "2020-01-01T16:00:00"
+        assert body["completionSource"] == body["structureCompletionSource"] == "CompletedAsPlanned"
+        assert r["changed"] == ["mark_complete", "completion stamp"]
+        assert r["completion_stamp"] == "written"
+        assert r["completed_at"] == "2020-01-01T16:00:00"
+
+    @pytest.mark.asyncio
+    async def test_a_set_mark_after_a_clear_replaces_both_sources_left_behind(self):
+        doc = _pair_doc(dated="2020-01-01", completionSource="CompletedAsPlanned",
+                        structureCompletionSource="CompletedAsPlanned")
+        http = _mock_get_then_post(doc)
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 1}])
+        body = _posted(http)
+        assert body["completionSource"] == body["structureCompletionSource"] == "MobileExecution"
+        assert body["completedDateTime"] == "2020-01-01T17:10:00"
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_clearing_twice_says_there_is_nothing_to_clear(self):
+        http = _mock_get_then_post(_cleared_doc())
+        r = await self._run(http, workout_id="46088866", clear_completion=True)
+        assert r["changed"] == []
+        assert r["completion_stamp"] == "not_stamped"
+
+    @pytest.mark.asyncio
+    async def test_there_is_no_time_to_replace_after_a_clear(self):
+        http = _mock_get_then_post(_cleared_doc())
+        r = await self._run(http, workout_id="46088866", completed_at="16:00", replace_completed_at=True)
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "no completion to change" in r["message"]
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_source_that_is_not_hand_made_still_blocks_a_mark(self):
+        http = _mock_get_then_post(_cleared_doc(source="DeviceFile"))
+        r = await self._run(http, workout_id="46088866", mark_complete=True, completed_at="16:00")
+        body = _posted(http)
+        assert body["completedDateTime"] is None
+        assert body["completionSource"] == "DeviceFile"
+        assert r["completion_stamp"] == "already_completed"
+        assert "completed_at" not in r

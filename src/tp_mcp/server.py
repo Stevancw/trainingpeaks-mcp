@@ -1497,8 +1497,10 @@ TOOLS = [
                         "Mark every set complete and copy prescribed values into executed "
                         "ones, so the workout reports real volume. Also stamp the workout "
                         "itself as completed (as the TrainingPeaks apps do), so it shows as "
-                        "done on the day and counts in the exercise history. The stamp is "
-                        "the time of the call, also for a workout dated an earlier day; a "
+                        "done on the day and counts in the exercise history. The completion "
+                        "time is completed_at when given; otherwise the time of the call for "
+                        "a workout dated today, and for a workout dated an earlier day its "
+                        "own date at its planned start time (12:00 if none). A "
                         "workout dated after today is not stamped, and an existing "
                         "completion stamp is left untouched. The result's completion_stamp "
                         "says which. 'Today' is the date on the machine running the server "
@@ -1511,6 +1513,16 @@ TOOLS = [
                     "description": (
                         "Report what would change without writing, including the resolved "
                         "exercise titles and set counts."
+                    ),
+                },
+                "completed_at": {
+                    "type": "string",
+                    "description": (
+                        "When the session was actually done, with mark_complete or mark_sets: "
+                        "'YYYY-MM-DDTHH:MM', or 'HH:MM' for that time on the workout's own date, "
+                        "in the athlete's local time. Use it when logging afterwards (e.g. he "
+                        "trained at 15:00 yesterday). It becomes the completion time when a "
+                        "stamp is written; a workout that already has one keeps it."
                     ),
                 },
                 "mark_sets": {
@@ -2103,7 +2115,8 @@ async def _h_update_strength(args):
         date=args.get("date"),
         exercise_edits=args.get("exercise_edits"),
         start_time=args.get("start_time"),
-        mark_sets=args.get("mark_sets"))
+        mark_sets=args.get("mark_sets"),
+        completed_at=args.get("completed_at"))
 
 @_handler("tp_copy_strength_workout")
 async def _h_copy_strength(args):

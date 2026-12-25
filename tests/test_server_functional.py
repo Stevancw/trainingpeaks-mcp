@@ -168,7 +168,8 @@ class TestListTools:
         t = next(t for t in tools if t.name == "tp_update_strength_workout")
         text = t.input_schema["properties"]["mark_complete"]["description"]
         assert "stamp the workout" in text and "exercise history" in text
-        assert "also for a workout dated an earlier day" in text
+        assert "completed_at when given" in text
+        assert "its own date at its planned start time" in text
         assert "dated after today is not stamped" in text
         assert "left untouched" in text  # a device-synced stamp is kept
         assert "completion_stamp" in text
@@ -246,6 +247,22 @@ class TestListTools:
         assert "structure" in props
         assert "structured_workout" in props
         assert "is_hidden" in props
+
+    @pytest.mark.asyncio
+    async def test_strength_update_advertises_completed_at_and_passes_it_on(self):
+        tools = await list_tools()
+        t = next(t for t in tools if t.name == "tp_update_strength_workout")
+        prop = t.input_schema["properties"]["completed_at"]
+        assert prop["type"] == "string"
+        assert "completed_at" not in t.input_schema["required"]
+        for phrase in ("YYYY-MM-DDTHH:MM", "HH:MM", "local time", "already has one keeps it"):
+            assert phrase in prop["description"], phrase
+        with patch("tp_mcp.server.tp_update_strength_workout", new=AsyncMock(return_value={"ok": True})) as tool:
+            await call_tool("tp_update_strength_workout",
+                            {"workout_id": "1", "mark_complete": True, "completed_at": "15:00"})
+            await call_tool("tp_update_strength_workout", {"workout_id": "2", "title": "x"})
+        assert tool.await_args_list[0].kwargs["completed_at"] == "15:00"
+        assert tool.await_args_list[1].kwargs["completed_at"] is None
 
     @pytest.mark.asyncio
     async def test_strength_update_advertises_mark_sets(self):

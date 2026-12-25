@@ -93,11 +93,16 @@ Update semantics (probed 2026-08-02, live API):
     that carry a completion time (checked 2026-12-25). `mark_complete`
     therefore writes the stamp too, when none is there already (a
     device-synced workout keeps its own), for a workout dated today or
-    earlier. For an earlier day the stamp is still the moment of the call,
-    as in the apps: "complete as planned" on the web and a session in the
-    mobile app, each done on an entry dated the day before, both wrote the
-    time of the action (observed 2026-12-25), and the workout then appeared
-    in the exercise history. A workout dated after today is left alone.
+    earlier. The apps write the time of the action, also on an earlier day:
+    "complete as planned" on the web and a session in the mobile app, each
+    done on an entry dated the day before, both wrote the time of the action
+    (observed 2026-12-25), and the workout then appeared in the exercise
+    history. This tool is used to log a session after the event, so it
+    writes when the session was done instead: `completed_at` when the
+    caller gives it; otherwise the time of the call for a workout dated
+    today, and for an earlier day the workout's own date at its planned
+    start time (12:00 when it has none) - the same shape as a tick made on
+    the day itself. A workout dated after today is left alone.
     WHAT EACH APP WRITES (observed 2026-12-25). The web app can only
     complete a whole workout as planned: both sources "CompletedAsPlanned",
     start = completed, every set complete with executed = prescribed. Its
@@ -119,8 +124,9 @@ Update semantics (probed 2026-08-02, live API):
     "Today" and the stamp both come from this machine's clock. Where the
     server runs in another time zone from the athlete (a container on UTC,
     say), the date test can be a day out near midnight and the stamp is off
-    by the difference: set TZ. A time zone or a completion time supplied by
-    the caller would remove that dependence.
+    by the difference: set TZ. A completion time given by the caller
+    (`completed_at`) is written as given, which removes that dependence
+    for the stamp; the date test still uses this machine's clock.
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -135,7 +141,8 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import date as _date
-from datetime import datetime
+from datetime import datetime, timedelta
+from datetime import time as _time
 from functools import lru_cache
 from typing import Any, TypeGuard
 
@@ -964,8 +971,51 @@ _COMPLETED_AS_PLANNED = "CompletedAsPlanned"
 _MOBILE_EXECUTION = "MobileExecution"
 
 
+_DEFAULT_COMPLETION_TIME = _time(12, 0, 0)
+
+
+def _on_its_own_day(prescribed: str, start_time: Any) -> datetime:
+    """The workout's own date at its planned start time, or at 12:00 when it has none."""
+    try:
+        clock = _time.fromisoformat(str(start_time).strip()).replace(microsecond=0, tzinfo=None)
+    except ValueError:
+        clock = _DEFAULT_COMPLETION_TIME
+    return datetime.combine(_date.fromisoformat(prescribed), clock)
+
+
+def _parse_completed_at(value: Any, workout_date: str | None) -> tuple[datetime | None, str | None]:
+    """Read `completed_at`: a date and time, or a time alone on the workout's own date.
+
+    Returns (moment, None) or (None, message). Any zone is dropped:
+    TrainingPeaks stores these times with none, as wall-clock time.
+    """
+    hint = 'completed_at must be "YYYY-MM-DDTHH:MM", or "HH:MM" for that time on the workout\'s own date.'
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return None, hint
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        clock = _time.fromisoformat(text)
+    except ValueError:
+        if len(text) <= 10:  # a date with no time says nothing about when
+            return None, hint
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None, hint
+    else:
+        if workout_date is None:
+            return None, "completed_at gives a time only, and the workout has no date to put it on."
+        moment = datetime.combine(_date.fromisoformat(workout_date), clock)
+    return moment.replace(microsecond=0, tzinfo=None), None
+
+
 def _stamp_completion(
-    doc: dict[str, Any], now: datetime | None = None, source: str = _COMPLETED_AS_PLANNED
+    doc: dict[str, Any],
+    now: datetime | None = None,
+    source: str = _COMPLETED_AS_PLANNED,
+    at: datetime | None = None,
 ) -> str:
     """Stamp the workout itself as completed, the way the TrainingPeaks apps do.
 
@@ -974,9 +1024,10 @@ def _stamp_completion(
     workout-level stamp, and TrainingPeaks' exercise history lists only
     workouts that carry one (see the module notes).
 
-    The stamp is the moment of the call, also for a workout dated an earlier
-    day: the apps write the time of the action there too. It is not written
-    when:
+    The time written is when the session was done: `at` when the caller
+    gave one; otherwise the moment of the call for a workout dated today,
+    and for a workout dated an earlier day its own date at its planned start
+    time (12:00 when it has none). It is not written when:
       - the workout already has a completion time or source - a
         device-synced one, or one completed in the app - which is left
         exactly as it is;
@@ -996,6 +1047,10 @@ def _stamp_completion(
     prescribed = _iso_date(str(doc.get("prescribedDate") or "")[:10])
     if prescribed is None or prescribed > moment.date().isoformat():
         return "other_day"
+    if at is not None:
+        moment = at.replace(microsecond=0, tzinfo=None)
+    elif prescribed < moment.date().isoformat():
+        moment = _on_its_own_day(prescribed, doc.get("prescribedStartTime"))
     stamp = moment.isoformat()
     doc["completionSource"] = source
     if doc.get("structureCompletionSource") is None:
@@ -1191,6 +1246,7 @@ async def tp_update_strength_workout(
     exercise_edits: list[dict[str, Any]] | None = None,
     start_time: str | None = None,
     mark_sets: list[dict[str, Any]] | None = None,
+    completed_at: str | None = None,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions, start time).
 
@@ -1214,11 +1270,14 @@ async def tp_update_strength_workout(
             executed ones, so the workout reports real volume and compliance.
             Also stamp the workout itself as completed the way the
             TrainingPeaks apps do, so it shows as done on the day and counts
-            in the exercise history. The stamp is the time of the call, also
-            for a workout dated an earlier day. A workout dated after today
-            is not stamped, and an existing completion stamp is never
-            changed. The result's `completion_stamp` says which: "written",
-            "other_day" (dated after today) or "already_completed". "Today"
+            in the exercise history. The completion time is `completed_at`
+            when given; otherwise the time of the call for a workout dated
+            today, and for a workout dated an earlier day its own date at
+            its planned start time (12:00 if it has none). A workout dated
+            after today is not stamped, and an existing completion stamp is
+            never changed. The result's `completion_stamp` says which:
+            "written" (the time is then in `completed_at`), "other_day"
+            (dated after today) or "already_completed". "Today"
             is the date on the machine running
             the server and the stamp is its clock time, so a server in a
             container on UTC should have TZ set to the athlete's time zone.
@@ -1254,12 +1313,19 @@ async def tp_update_strength_workout(
             (`completion_stamp`, as for mark_complete); un-marking never
             removes a stamp. Cannot be combined with mark_complete. Use
             dry_run first to check the addressing.
+        completed_at: When the session was actually done, for a call with
+            mark_complete or mark_sets that logs it afterwards:
+            "YYYY-MM-DDTHH:MM", or "HH:MM" for that time on the workout's
+            own date, in the athlete's local time (any zone is dropped). It
+            becomes the workout's completion time when a stamp is written;
+            a workout that already has one keeps it.
 
     Returns:
         Dict with the workout_id, before/after block and set counts, the fields
         changed, and (for dry runs) `dry_run: True` with nothing written. With
         mark_sets, `marked_sets` lists the sets newly completed, and
-        `unmarked_sets` / `added_sets` those un-marked or added.
+        `unmarked_sets` / `added_sets` those un-marked or added. When a
+        completion stamp is written, `completed_at` is the time stored.
     """
     wid = str(workout_id).strip()
     if not wid:
@@ -1281,6 +1347,12 @@ async def tp_update_strength_workout(
             "VALIDATION_ERROR",
             "Use mark_complete (everything) or mark_sets (chosen sets), not both.",
         )
+    if completed_at is not None:
+        if not mark_complete and mark_sets is None:
+            return _err("VALIDATION_ERROR", "completed_at goes with mark_complete or mark_sets.")
+        _, problem = _parse_completed_at(completed_at, "2000-01-01")
+        if problem:
+            return _err("VALIDATION_ERROR", problem)
     if (
         blocks is None
         and title is None
@@ -1363,12 +1435,22 @@ async def tp_update_strength_workout(
                 if start_time is not None:
                     doc["prescribedStartTime"] = start_time_norm
                     changed.append("start_time")
+                done_at: datetime | None = None
+                if completed_at is not None:
+                    # A time alone goes on the workout's date as it stands
+                    # after any move in this same call.
+                    own_date = _iso_date(str(doc.get("prescribedDate") or "")[:10])
+                    done_at, problem = _parse_completed_at(completed_at, own_date)
+                    if done_at is None:
+                        return _err("VALIDATION_ERROR", problem or "completed_at could not be read.")
+                    if done_at > datetime.now() + timedelta(days=1):
+                        return _err("VALIDATION_ERROR", "completed_at is in the future.")
                 completion_stamp: str | None = None
                 set_marks: dict[str, list[dict[str, Any]]] | None = None
                 if mark_complete:
                     _mark_complete(doc.get("blocks") or [])
                     changed.append("mark_complete")
-                    completion_stamp = _stamp_completion(doc)
+                    completion_stamp = _stamp_completion(doc, at=done_at)
                     if completion_stamp == "written":
                         changed.append("completion stamp")
                 elif mark_sets is not None:
@@ -1383,9 +1465,15 @@ async def tp_update_strength_workout(
                     if plan.complete or plan.add:
                         # Something was done: the mobile app stamps even a
                         # part-done session. Un-marking alone stamps nothing.
-                        completion_stamp = _stamp_completion(doc, source=_MOBILE_EXECUTION)
+                        completion_stamp = _stamp_completion(doc, source=_MOBILE_EXECUTION, at=done_at)
                         if completion_stamp == "written":
                             changed.append("completion stamp")
+                    elif done_at is not None:
+                        return _err(
+                            "VALIDATION_ERROR",
+                            "completed_at goes with a call that completes or adds a set; "
+                            "this one only un-marks.",
+                        )
 
                 doc["snapshot"] = _recount(doc.get("blocks") or [])
 
@@ -1403,6 +1491,8 @@ async def tp_update_strength_workout(
                     }
                     if completion_stamp is not None:
                         preview["completion_stamp"] = completion_stamp
+                    if completion_stamp == "written":
+                        preview["completed_at"] = doc.get("completedDateTime")
                     if set_marks is not None:
                         preview.update(set_marks)
                     return preview
@@ -1443,6 +1533,8 @@ async def tp_update_strength_workout(
         }
         if completion_stamp is not None:
             result["completion_stamp"] = completion_stamp
+        if completion_stamp == "written":
+            result["completed_at"] = doc.get("completedDateTime")
         if set_marks is not None:
             result.update(set_marks)
         # The upsert must edit in place; a different id means a duplicate was

@@ -2495,17 +2495,24 @@ class TestUnpairStrength:
     @pytest.mark.asyncio
     async def test_it_posts_no_body_to_the_workouts_own_address(self):
         http = _request_http(_resp(200, {"data": dict(_RECORDED)}))
-        http.post.return_value = _resp(200, {"data": {"id": 111, "title": "a private title"}, "errors": {}})
+        # The answer as TrainingPeaks gives it (seen 2026-12-25): not wrapped in `data`.
+        http.post.return_value = _resp(200, {
+            "originalWorkout": {"id": 111, "files": [], "eligibleForUnpair": False},
+            "originalWorkoutSummary": {"hasFileData": False},
+            "deviceCompletedWorkout": {"id": 999001, "title": "a private title", "blocks": []},
+            "deviceCompletedWorkoutSummary": {"hasFileData": True},
+        })
         r = await _with_api(http, tp_unpair_strength_workout, "111")
-        assert r["unpaired"] is True and r["workout_id"] == "111"
+        assert r == {
+            "unpaired": True, "workout_id": "111",
+            "planned_workout_id": "111", "recorded_workout_id": "999001",
+        }
         call = http.post.call_args
         assert call.args[0].endswith("/rx/activity/v1/workouts/111/unpair")
         assert call.kwargs["json"] is None
         assert "Content-Type" not in call.kwargs["headers"]
         assert call.kwargs["headers"]["Authorization"].startswith("Bearer ")
-        # Only the shape of the answer comes back, never its values.
-        assert set(r["response_shape"]["data"]) == {"id", "title"}
-        assert "a private title" not in repr(r)
+        assert "a private title" not in repr(r)  # ids only, nothing of the workout itself
 
     @pytest.mark.asyncio
     async def test_it_is_refused_when_trainingpeaks_says_not_eligible(self):
@@ -2530,7 +2537,9 @@ class TestUnpairStrength:
         empty.json.side_effect = ValueError("no body")
         http.post.return_value = empty
         r = await _with_api(http, tp_unpair_strength_workout, "111")
-        assert r == {"unpaired": True, "workout_id": "111", "response_shape": None}
+        assert r["unpaired"] is True and r["workout_id"] == "111"
+        assert "recorded_workout_id" not in r
+        assert "list the day" in r["note"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("bad", ["../workouts/1", "12/34", "abc", "", " "])
@@ -2568,15 +2577,33 @@ class TestPairStrength:
     @pytest.mark.asyncio
     async def test_it_sends_both_ids_as_numbers_under_the_apps_field_names(self):
         http = _request_http(_resp(200, {"data": dict(_RECORDED)}), _resp(200, {"data": dict(_NO_RECORDING)}))
-        http.post.return_value = _resp(200, {"data": {"id": 222}})
+        # The answer is the merged workout document itself, not wrapped in `data`.
+        http.post.return_value = _resp(200, {
+            "id": 222, "complianceState": "Compliant", "completionSource": "DeviceFile",
+            "title": "a private title", "files": [{"fileName": "a.fit"}]})
         r = await _with_api(http, tp_pair_strength_workout, "111", "222")
         call = http.post.call_args
         assert call.args[0].endswith("/rx/activity/v1/workouts/pair")
         assert call.kwargs["json"] == {"noFileWorkoutId": 222, "fileWorkoutId": 111}
         assert call.kwargs["headers"]["Content-Type"] == "application/json"
-        assert r["paired"] is True
-        assert r["recorded_workout_id"] == "111" and r["planned_workout_id"] == "222"
-        assert set(r["response_shape"]["data"]) == {"id"}
+        assert r == {
+            "paired": True, "workout_id": "222", "removed_workout_id": "111",
+            "compliance_state": "Compliant", "completion_source": "DeviceFile",
+        }
+
+    @pytest.mark.asyncio
+    async def test_an_answer_wrapped_in_data_or_empty_is_read_the_same_way(self):
+        for answer, state in (
+            ({"data": {"id": 222, "complianceState": "Compliant", "completionSource": "DeviceFile"}}, "Compliant"),
+            (None, None),
+        ):
+            http = _request_http(
+                _resp(200, {"data": dict(_RECORDED)}), _resp(200, {"data": dict(_NO_RECORDING)}))
+            http.post.return_value = _resp(200, answer)
+            r = await _with_api(http, tp_pair_strength_workout, "111", "222")
+            assert r["paired"] is True
+            assert r["workout_id"] == "222" and r["removed_workout_id"] == "111"
+            assert r["compliance_state"] == state
 
     @pytest.mark.asyncio
     async def test_it_is_refused_when_the_recorded_workout_has_no_recording(self):

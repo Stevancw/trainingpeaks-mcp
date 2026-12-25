@@ -1650,9 +1650,10 @@ TOOLS = [
             "tp_get_strength_workouts); endurance workouts use tp_unpair_workout. Refused when "
             "TrainingPeaks marks the workout as not eligible (no recording on it). The entry "
             "the recording leaves goes back to an untouched plan: its set ticks, executed "
-            "values, RPE and feel are removed, so read it first if they must be put back. Returns "
-            "response_shape, the field names of TrainingPeaks' answer without values. List the "
-            "day with tp_get_strength_workouts afterwards to see which entries now exist."
+            "values, RPE, feel and planned start time are removed, so read it first if they "
+            "must be put back. The recording becomes a stand-alone entry with a new id: the "
+            "result gives it as recorded_workout_id, and the entry left behind as "
+            "planned_workout_id."
         ),
         input_schema={
             "type": "object",
@@ -1671,10 +1672,11 @@ TOOLS = [
             "Pair a device recording with a strength workout that has none. Strength ids only "
             "(from tp_get_strength_workouts); endurance workouts use tp_pair_workout. Refused "
             "when the recorded workout carries no recording or the planned one already has one. "
-            "The receiving workout keeps its own ticks and takes the recording's times, RPE and "
-            "feel; its planned start time may be cleared. "
-            "Returns response_shape, the field names of TrainingPeaks' answer without values. "
-            "List the day with tp_get_strength_workouts afterwards: one of the two ids may be gone."
+            "TrainingPeaks completes the planned workout as planned when it pairs (every set "
+            "ticked, executed = prescribed) and gives it the recording's times, RPE and feel; "
+            "record anything done differently with mark_sets afterwards, and put a lost planned "
+            "start time back with start_time. The result gives workout_id (the workout that now "
+            "holds both) and removed_workout_id (the stand-alone recorded entry, now gone)."
         ),
         input_schema={
             "type": "object",

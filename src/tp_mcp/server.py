@@ -1522,7 +1522,29 @@ TOOLS = [
                         "'YYYY-MM-DDTHH:MM', or 'HH:MM' for that time on the workout's own date, "
                         "in the athlete's local time. Use it when logging afterwards (e.g. he "
                         "trained at 15:00 yesterday). It becomes the completion time when a "
-                        "stamp is written; a workout that already has one keeps it."
+                        "stamp is written; a workout that already has one keeps it, unless "
+                        "replace_completed_at is true."
+                    ),
+                },
+                "replace_completed_at": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "With completed_at: also change the completion time of a workout that "
+                        "already has one, with or without a mark in the same call. Only for a "
+                        "completion made by hand (web, mobile app or this tool); one from a "
+                        "device recording is refused."
+                    ),
+                },
+                "clear_completion": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Remove the workout's completion stamp, to undo a mark made by mistake. "
+                        "Sets keep their ticks and values: un-mark them with mark_sets in the "
+                        "same call if they should go too. Refused for a completion from a device "
+                        "recording. Not with mark_complete, completed_at, or marks that complete "
+                        "or add a set."
                     ),
                 },
                 "mark_sets": {
@@ -1549,9 +1571,17 @@ TOOLS = [
                                 "type": "object",
                                 "description": "Values actually done on the chosen sets, e.g. {Reps: 8}.",
                             },
+                            "clear_executed": {
+                                "type": "boolean",
+                                "description": "With complete: false, also blank the executed values.",
+                            },
                             "add": {
                                 "type": "object",
                                 "description": "One extra done set for a single exercise, e.g. {Reps: 6}.",
+                            },
+                            "remove": {
+                                "type": "boolean",
+                                "description": "Take away the chosen sets; only sets added as done.",
                             },
                         },
                         "required": ["block"],
@@ -1564,9 +1594,11 @@ TOOLS = [
                         "first two; add exercise: N for one exercise in a block with several. By "
                         "default the chosen sets are flagged complete with executed = prescribed "
                         "where blank. executed: {Reps: 8} records those values instead. complete: "
-                        "false un-marks the sets and keeps their executed values. add: {Reps: 6} "
-                        "appends one extra done set, one that was not planned, to a single "
-                        "exercise. Nothing else is touched. Completing or adding a set also stamps "
+                        "false un-marks the sets and keeps their executed values (clear_executed: "
+                        "true blanks them too). add: {Reps: 6} appends one extra done set, one "
+                        "that was not planned, to a single exercise; {sets: [3], remove: true} "
+                        "takes such an added set away again (TrainingPeaks leaves added sets out "
+                        "of its set total). Nothing else is touched. Completing or adding a set also stamps "
                         "the workout as completed if it has no stamp yet (as the mobile app does "
                         "even for a part-done session; see completion_stamp); un-marking never "
                         "removes a stamp. Not with mark_complete. Use dry_run to check the "
@@ -2116,7 +2148,9 @@ async def _h_update_strength(args):
         exercise_edits=args.get("exercise_edits"),
         start_time=args.get("start_time"),
         mark_sets=args.get("mark_sets"),
-        completed_at=args.get("completed_at"))
+        completed_at=args.get("completed_at"),
+        replace_completed_at=bool(args.get("replace_completed_at", False)),
+        clear_completion=bool(args.get("clear_completion", False)))
 
 @_handler("tp_copy_strength_workout")
 async def _h_copy_strength(args):

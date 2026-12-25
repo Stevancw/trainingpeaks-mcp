@@ -265,6 +265,26 @@ class TestListTools:
         assert tool.await_args_list[1].kwargs["completed_at"] is None
 
     @pytest.mark.asyncio
+    async def test_strength_update_advertises_the_completion_edits_and_passes_them_on(self):
+        tools = await list_tools()
+        t = next(t for t in tools if t.name == "tp_update_strength_workout")
+        props = t.input_schema["properties"]
+        for name in ("replace_completed_at", "clear_completion"):
+            assert props[name]["type"] == "boolean", name
+            assert props[name]["default"] is False, name
+            assert name not in t.input_schema["required"], name
+            assert "device" in props[name]["description"], name  # recordings are never touched
+        with patch("tp_mcp.server.tp_update_strength_workout", new=AsyncMock(return_value={"ok": True})) as tool:
+            await call_tool("tp_update_strength_workout", {"workout_id": "1", "clear_completion": True})
+            await call_tool("tp_update_strength_workout",
+                            {"workout_id": "2", "completed_at": "15:00", "replace_completed_at": True})
+            await call_tool("tp_update_strength_workout", {"workout_id": "3", "title": "x"})
+        first, second, third = (c.kwargs for c in tool.await_args_list)
+        assert first["clear_completion"] is True and first["replace_completed_at"] is False
+        assert second["replace_completed_at"] is True and second["clear_completion"] is False
+        assert third["clear_completion"] is False and third["replace_completed_at"] is False
+
+    @pytest.mark.asyncio
     async def test_strength_update_advertises_mark_sets(self):
         tools = await list_tools()
         t = next(t for t in tools if t.name == "tp_update_strength_workout")
@@ -272,7 +292,7 @@ class TestListTools:
         assert prop["type"] == "array"
         assert prop["items"]["required"] == ["block"]
         assert set(prop["items"]["properties"]) == {
-            "block", "exercise", "sets", "first", "complete", "executed", "add"}
+            "block", "exercise", "sets", "first", "complete", "executed", "add", "clear_executed", "remove"}
         assert prop["items"]["properties"]["complete"]["type"] == "boolean"
         assert "mark_sets" not in t.input_schema["required"]
         for phrase in ("PART", "un-marks", "executed", "add", "stamps", "dry_run"):

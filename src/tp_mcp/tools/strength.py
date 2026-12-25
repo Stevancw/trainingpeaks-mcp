@@ -127,6 +127,11 @@ Update semantics (probed 2026-08-02, live API):
     by the difference: set TZ. A completion time given by the caller
     (`completed_at`) is written as given, which removes that dependence
     for the stamp; the date test still uses this machine's clock.
+    An existing stamp is changed or removed only on request
+    (`replace_completed_at`, `clear_completion`), and only when its source
+    is one a person writes ("CompletedAsPlanned", "MobileExecution"). A
+    device recording's ("DeviceFile") belongs to the recording. Whether
+    TrainingPeaks accepts a cleared stamp has not been seen yet.
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -657,7 +662,10 @@ def _recount(blocks: list[dict[str, Any]]) -> dict[str, Any]:
     """Recompute the snapshot counters from the blocks themselves.
 
     Counts actual `isComplete` flags rather than assuming, so the snapshot stays
-    honest when a partially-completed workout is edited or appended to.
+    honest when a partially-completed workout is edited or appended to. A set
+    added as done counts as completed but is left out of `totalSets`, which is
+    how TrainingPeaks counts it (seen 2026-12-25: its total stayed at the
+    planned sets after one was added).
     """
     total_sets = completed_sets = 0
     total_pres = completed_pres = 0
@@ -670,7 +678,7 @@ def _recount(blocks: list[dict[str, Any]]) -> dict[str, Any]:
         for p in block_pres:
             sets = p.get("sets") or []
             done = sum(1 for s in sets if s.get("isComplete"))
-            total_sets += len(sets)
+            total_sets += sum(1 for s in sets if s.get("setOrigin") != _ADDED_DURING_EXECUTION)
             completed_sets += done
             block_sets += len(sets)
             block_done += done
@@ -705,7 +713,9 @@ def _mark_complete(blocks: list[dict[str, Any]]) -> None:
                         pv["executedValue"] = pv.get("prescribedValue")
 
 
-_MARK_SETS_KEYS = {"block", "exercise", "sets", "first", "complete", "executed", "add"}
+_MARK_SETS_KEYS = {
+    "block", "exercise", "sets", "first", "complete", "executed", "add", "clear_executed", "remove",
+}
 _ADDED_DURING_EXECUTION = "AddedDuringExecution"
 
 
@@ -737,6 +747,8 @@ class _SetMarks:
     complete: list[tuple[int, int, int]] = field(default_factory=list)
     executed: dict[tuple[int, int, int], dict[str, str]] = field(default_factory=dict)
     uncomplete: list[tuple[int, int, int]] = field(default_factory=list)
+    clear: list[tuple[int, int, int]] = field(default_factory=list)
+    remove: list[tuple[int, int, int]] = field(default_factory=list)
     add: list[tuple[int, int, dict[str, str]]] = field(default_factory=list)
 
 
@@ -756,8 +768,10 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
     block; `sets` picks set positions and `first` the first N sets. Without
     `sets` or `first`, every set of the addressed exercise(s) is meant. The
     chosen sets are completed, or un-completed with `complete: false`;
-    `executed` gives the values to record on them. An item with `add` instead
-    appends one executed-only set to a single exercise.
+    `executed` gives the values to record on them and `clear_executed` (with
+    `complete: false`) blanks them. An item with `add` instead appends one
+    executed-only set to a single exercise, and one with `remove` takes such
+    added sets away again.
 
     Returns (plan, None), or (None, message) for the first problem found.
     """
@@ -772,7 +786,7 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
         if unknown:
             return None, (
                 f"{where}: unknown key(s) {unknown}; use block, exercise, sets, first, "
-                "complete, executed, add."
+                "complete, executed, clear_executed, add, remove."
             )
         block_no = item.get("block")
         if not _is_position(block_no):
@@ -796,7 +810,9 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
             return None, f"{where}: block {block_no} has no exercises."
 
         if "add" in item:
-            others = sorted(k for k in ("sets", "first", "complete", "executed") if k in item)
+            others = sorted(
+                k for k in ("sets", "first", "complete", "executed", "clear_executed", "remove") if k in item
+            )
             if others:
                 return None, f"{where}: add stands alone with block and exercise; remove {others}."
             if len(exercise_nos) != 1:
@@ -824,9 +840,23 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
             plan.add.append((block_no, exercise_nos[0], values))
             continue
 
+        remove = item.get("remove", False)
+        if not isinstance(remove, bool):
+            return None, f"{where}: remove must be true or false."
+        if remove:
+            others = sorted(k for k in ("first", "complete", "executed", "clear_executed") if k in item)
+            if others:
+                return None, f"{where}: remove goes with block, exercise and sets only; drop {others}."
+            if "sets" not in item:
+                return None, f"{where}: remove needs sets, the numbers of the added sets to take away."
         complete = item.get("complete", True)
         if not isinstance(complete, bool):
             return None, f"{where}: complete must be true or false."
+        clear_executed = item.get("clear_executed", False)
+        if not isinstance(clear_executed, bool):
+            return None, f"{where}: clear_executed must be true or false."
+        if clear_executed and complete:
+            return None, f"{where}: clear_executed goes with complete: false (un-mark and blank the values)."
         values = {}
         if "executed" in item:
             if not complete:
@@ -861,6 +891,22 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
                 set_nos = list(range(1, count + 1))
             for set_no in set_nos:
                 target = (block_no, exercise_no, set_no)
+                was_added = sets[set_no - 1].get("setOrigin") == _ADDED_DURING_EXECUTION
+                if remove:
+                    if not was_added:
+                        return None, (
+                            f"{where}: {spot}, set {set_no} is a planned set; only sets added as done "
+                            "(added: true in the read) are removed here. Change the plan with exercise_edits."
+                        )
+                    plan.remove.append(target)
+                    continue
+                if clear_executed:
+                    if was_added:
+                        return None, (
+                            f"{where}: {spot}, set {set_no} is an added set with executed values only; "
+                            "take it away with remove instead."
+                        )
+                    plan.clear.append(target)
                 if values:
                     present = _set_parameters(sets[set_no - 1])
                     missing = sorted(p for p in values if p not in present)
@@ -870,6 +916,15 @@ def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetM
                 (plan.complete if complete else plan.uncomplete).append(target)
     plan.complete = sorted(set(plan.complete))
     plan.uncomplete = sorted(set(plan.uncomplete))
+    plan.clear = sorted(set(plan.clear))
+    plan.remove = sorted(set(plan.remove))
+    gone = sorted(set(plan.remove) & (set(plan.complete) | set(plan.uncomplete)))
+    if gone:
+        block_no, exercise_no, set_no = gone[0]
+        return None, (
+            f"mark_sets: block {block_no}, exercise {exercise_no}, set {set_no} is both "
+            "removed and marked in this call."
+        )
     both = sorted(set(plan.complete) & set(plan.uncomplete))
     if both:
         block_no, exercise_no, set_no = both[0]
@@ -894,7 +949,10 @@ def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str,
       prescribed one; a value given in `executed` is recorded instead (and
       replaces one already there). An executed value that is already there and
       not named is never overwritten.
-    - Un-completing a set clears the flag and keeps its executed values.
+    - Un-completing a set clears the flag and keeps its executed values,
+      unless the plan also asks to blank them.
+    - Removing takes away sets that were added as done; planned sets are
+      never removed here.
     - An added set is `setOrigin: "AddedDuringExecution"`, complete, with
       executed values only.
     - A block's own `isComplete` is then whether every one of its sets is
@@ -902,7 +960,9 @@ def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str,
 
     Returns `marked_sets` (sets newly completed, grouped as
     `[{"block": 1, "exercise": 1, "sets": [1, 2]}]`), plus `unmarked_sets`
-    (newly un-completed) and `added_sets` when the plan asked for those.
+    (newly un-completed), `cleared_sets` (values blanked), `removed_sets`
+    and `added_sets` when the plan asked for those. Set numbers are those
+    before the call, except an added set's, which is its final position.
     """
     def the_set(target: tuple[int, int, int]) -> dict[str, Any]:
         block_no, exercise_no, set_no = target
@@ -929,6 +989,18 @@ def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str,
             unmarked.append(target)
         a_set["isComplete"] = False
 
+    cleared: list[tuple[int, int, int]] = []
+    for target in plan.clear:
+        for pv in the_set(target).get("parameterValues") or []:
+            if pv.get("executedValue") is not None:
+                pv["executedValue"] = None
+                if target not in cleared:
+                    cleared.append(target)
+
+    # Highest set number first, so the earlier positions stay valid.
+    for block_no, exercise_no, set_no in sorted(plan.remove, reverse=True):
+        del blocks[block_no - 1]["prescriptions"][exercise_no - 1]["sets"][set_no - 1]
+
     added: list[dict[str, Any]] = []
     for block_no, exercise_no, values in plan.add:
         sets = blocks[block_no - 1]["prescriptions"][exercise_no - 1].setdefault("sets", [])
@@ -951,7 +1023,7 @@ def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str,
         )
         added.append({"block": block_no, "exercise": exercise_no, "set": len(sets)})
 
-    touched = {t[0] for t in plan.complete} | {t[0] for t in plan.uncomplete} | {a[0] for a in plan.add}
+    touched = {t[0] for t in (*plan.complete, *plan.uncomplete, *plan.remove)} | {a[0] for a in plan.add}
     for block_no in touched:
         block = blocks[block_no - 1]
         all_sets = [s for p in block.get("prescriptions") or [] for s in p.get("sets") or []]
@@ -960,6 +1032,10 @@ def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str,
     report: dict[str, list[dict[str, Any]]] = {"marked_sets": _grouped(marked)}
     if plan.uncomplete:
         report["unmarked_sets"] = _grouped(unmarked)
+    if plan.clear:
+        report["cleared_sets"] = _grouped(cleared)
+    if plan.remove:
+        report["removed_sets"] = _grouped(plan.remove)
     if plan.add:
         report["added_sets"] = added
     return report
@@ -969,6 +1045,52 @@ _COMPLETED_AS_PLANNED = "CompletedAsPlanned"
 # What the mobile app writes for a session executed set by set, part-done or
 # not (observed 2026-12-25). Used for marks made set by set with `mark_sets`.
 _MOBILE_EXECUTION = "MobileExecution"
+
+
+# A completion written by hand, on the web or in the mobile app, or by this
+# tool. Anything else (a device recording is "DeviceFile") belongs to the
+# recording and is never changed or removed here.
+_EDITABLE_COMPLETION_SOURCES = {_COMPLETED_AS_PLANNED, _MOBILE_EXECUTION}
+_STAMP_FIELDS = (
+    "completionSource", "structureCompletionSource", "startDateTime", "completedDateTime",
+    "executedDurationInSeconds",
+)
+
+
+def _has_stamp(doc: dict[str, Any]) -> bool:
+    return doc.get("completedDateTime") is not None or doc.get("completionSource") is not None
+
+
+def _locked_completion(doc: dict[str, Any]) -> str | None:
+    """Why this workout's completion must not be edited, or None when it may be."""
+    source = doc.get("completionSource")
+    if source in _EDITABLE_COMPLETION_SOURCES:
+        return None
+    return (
+        f"This workout's completion comes from {source or 'an unknown source'} (a device "
+        "recording, for example), not from a manual mark; it is left as it is."
+    )
+
+
+def _retime_completion(doc: dict[str, Any], at: datetime) -> None:
+    """Move an existing manual stamp to `at`, keeping the length of the session. In-place."""
+    completed = at.replace(microsecond=0, tzinfo=None)
+    span = timedelta(0)
+    try:
+        old_start = datetime.fromisoformat(str(doc.get("startDateTime")))
+        old_completed = datetime.fromisoformat(str(doc.get("completedDateTime")))
+        if old_completed >= old_start:
+            span = old_completed - old_start
+    except (ValueError, TypeError):
+        pass
+    doc["completedDateTime"] = completed.isoformat()
+    doc["startDateTime"] = (completed - span).isoformat()
+
+
+def _clear_completion(doc: dict[str, Any]) -> None:
+    """Take the workout-level stamp away, back to a planned workout's nulls. In-place."""
+    for key in _STAMP_FIELDS:
+        doc[key] = None
 
 
 _DEFAULT_COMPLETION_TIME = _time(12, 0, 0)
@@ -1247,6 +1369,8 @@ async def tp_update_strength_workout(
     start_time: str | None = None,
     mark_sets: list[dict[str, Any]] | None = None,
     completed_at: str | None = None,
+    replace_completed_at: bool = False,
+    clear_completion: bool = False,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions, start time).
 
@@ -1301,6 +1425,10 @@ async def tp_update_strength_workout(
                 sets instead (parameters the set already has);
               - `"complete": false` un-marks the chosen sets and keeps their
                 executed values, as the mobile app does;
+              - `"complete": false, "clear_executed": true` also blanks the
+                executed values of the un-marked sets;
+              - `"sets": [3], "remove": true` takes away sets that were added
+                as done (never planned sets);
               - `"add": {"Reps": 6}` appends one extra done set, one that was
                 not planned, to a single exercise (no sets/first with it).
                 Not yet tried in a Superset or Circuit block, where
@@ -1318,14 +1446,30 @@ async def tp_update_strength_workout(
             "YYYY-MM-DDTHH:MM", or "HH:MM" for that time on the workout's
             own date, in the athlete's local time (any zone is dropped). It
             becomes the workout's completion time when a stamp is written;
-            a workout that already has one keeps it.
+            a workout that already has one keeps it, unless
+            replace_completed_at is set.
+        replace_completed_at: With completed_at, also change the completion
+            time of a workout that already has one (the length of the
+            session is kept). Works with or without a mark in the same
+            call. Only for a completion made by hand (on the web, in the
+            mobile app or by this tool); one that comes from a device
+            recording is refused.
+        clear_completion: Remove the workout's completion stamp, to undo a
+            mark made by mistake. The sets keep their ticks and values:
+            un-mark them with mark_sets in the same call if they should go
+            too. Refused for a completion that comes from a device
+            recording. Not with mark_complete, completed_at, or marks that
+            complete or add a set.
 
     Returns:
         Dict with the workout_id, before/after block and set counts, the fields
         changed, and (for dry runs) `dry_run: True` with nothing written. With
         mark_sets, `marked_sets` lists the sets newly completed, and
-        `unmarked_sets` / `added_sets` those un-marked or added. When a
-        completion stamp is written, `completed_at` is the time stored.
+        `unmarked_sets` / `cleared_sets` / `removed_sets` / `added_sets` the
+        others. When a completion stamp is written or its time replaced
+        (`completion_stamp` "written" or "replaced"), `completed_at` is the
+        time stored; after clear_completion it is "cleared", or
+        "not_stamped" when there was none.
     """
     wid = str(workout_id).strip()
     if not wid:
@@ -1347,9 +1491,21 @@ async def tp_update_strength_workout(
             "VALIDATION_ERROR",
             "Use mark_complete (everything) or mark_sets (chosen sets), not both.",
         )
+    if clear_completion and (mark_complete or completed_at is not None or replace_completed_at):
+        return _err(
+            "VALIDATION_ERROR",
+            "clear_completion removes the completion; it cannot go with mark_complete, "
+            "completed_at or replace_completed_at.",
+        )
+    if replace_completed_at and completed_at is None:
+        return _err("VALIDATION_ERROR", "replace_completed_at needs completed_at, the new time.")
     if completed_at is not None:
-        if not mark_complete and mark_sets is None:
-            return _err("VALIDATION_ERROR", "completed_at goes with mark_complete or mark_sets.")
+        if not mark_complete and mark_sets is None and not replace_completed_at:
+            return _err(
+                "VALIDATION_ERROR",
+                "completed_at goes with mark_complete or mark_sets (or with replace_completed_at "
+                "to change an existing completion time).",
+            )
         _, problem = _parse_completed_at(completed_at, "2000-01-01")
         if problem:
             return _err("VALIDATION_ERROR", problem)
@@ -1362,11 +1518,14 @@ async def tp_update_strength_workout(
         and start_time is None
         and mark_sets is None
         and not mark_complete
+        and not clear_completion
+        and completed_at is None
     ):
         return _err(
             "VALIDATION_ERROR",
             "Nothing to update: provide blocks, exercise_edits, title, instructions, "
-            "date, start_time, mark_sets or mark_complete.",
+            "date, start_time, mark_sets, mark_complete, clear_completion or "
+            "completed_at with replace_completed_at.",
         )
     try:
         start_time_norm = _normalise_start_time(start_time)
@@ -1447,12 +1606,12 @@ async def tp_update_strength_workout(
                         return _err("VALIDATION_ERROR", "completed_at is in the future.")
                 completion_stamp: str | None = None
                 set_marks: dict[str, list[dict[str, Any]]] | None = None
+                # Whether this call marks something as done, and how it was done.
+                done_source: str | None = None
                 if mark_complete:
                     _mark_complete(doc.get("blocks") or [])
                     changed.append("mark_complete")
-                    completion_stamp = _stamp_completion(doc, at=done_at)
-                    if completion_stamp == "written":
-                        changed.append("completion stamp")
+                    done_source = _COMPLETED_AS_PLANNED
                 elif mark_sets is not None:
                     # Positions refer to the blocks as they stand after any
                     # replace, append or exercise edit in this same call.
@@ -1465,15 +1624,46 @@ async def tp_update_strength_workout(
                     if plan.complete or plan.add:
                         # Something was done: the mobile app stamps even a
                         # part-done session. Un-marking alone stamps nothing.
-                        completion_stamp = _stamp_completion(doc, source=_MOBILE_EXECUTION, at=done_at)
-                        if completion_stamp == "written":
-                            changed.append("completion stamp")
-                    elif done_at is not None:
+                        done_source = _MOBILE_EXECUTION
+
+                if clear_completion:
+                    if done_source is not None:
                         return _err(
                             "VALIDATION_ERROR",
-                            "completed_at goes with a call that completes or adds a set; "
-                            "this one only un-marks.",
+                            "clear_completion cannot go with marks that complete or add a set.",
                         )
+                    if not _has_stamp(doc):
+                        completion_stamp = "not_stamped"
+                    else:
+                        locked = _locked_completion(doc)
+                        if locked:
+                            return _err("VALIDATION_ERROR", locked)
+                        _clear_completion(doc)
+                        completion_stamp = "cleared"
+                        changed.append("completion stamp cleared")
+                elif replace_completed_at and done_at is not None and _has_stamp(doc):
+                    locked = _locked_completion(doc)
+                    if locked:
+                        return _err("VALIDATION_ERROR", locked)
+                    _retime_completion(doc, done_at)
+                    completion_stamp = "replaced"
+                    changed.append("completion time")
+                elif done_source is not None:
+                    completion_stamp = _stamp_completion(doc, source=done_source, at=done_at)
+                    if completion_stamp == "written":
+                        changed.append("completion stamp")
+                elif replace_completed_at:
+                    return _err(
+                        "VALIDATION_ERROR",
+                        "This workout has no completion to change; complete it with mark_complete "
+                        "or mark_sets.",
+                    )
+                elif done_at is not None:
+                    return _err(
+                        "VALIDATION_ERROR",
+                        "completed_at goes with a call that completes or adds a set; "
+                        "this one only un-marks.",
+                    )
 
                 doc["snapshot"] = _recount(doc.get("blocks") or [])
 
@@ -1491,7 +1681,7 @@ async def tp_update_strength_workout(
                     }
                     if completion_stamp is not None:
                         preview["completion_stamp"] = completion_stamp
-                    if completion_stamp == "written":
+                    if completion_stamp in ("written", "replaced"):
                         preview["completed_at"] = doc.get("completedDateTime")
                     if set_marks is not None:
                         preview.update(set_marks)
@@ -1533,7 +1723,7 @@ async def tp_update_strength_workout(
         }
         if completion_stamp is not None:
             result["completion_stamp"] = completion_stamp
-        if completion_stamp == "written":
+        if completion_stamp in ("written", "replaced"):
             result["completed_at"] = doc.get("completedDateTime")
         if set_marks is not None:
             result.update(set_marks)

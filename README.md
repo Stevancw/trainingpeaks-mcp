@@ -135,7 +135,7 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | `tp_get_strength_summary` | Get a strength workout's compliance summary (blocks/prescriptions/sets completed) |
 | `tp_get_strength_workouts` | List strength/gym workouts in a date range (they don't appear in `tp_get_workouts`) |
 | `tp_get_strength_workout` | Get a strength workout's full detail: blocks, exercises (with IDs), sets, prescribed vs executed weights, comments and private note, and the workout-level `completion` fields; `raw_shape: true` adds a masked dump of the raw field names for diagnostics |
-| `tp_update_strength_workout` | Update a strength workout in place (move to another date, edit or remove single exercises, replace/append blocks, retitle, set `start_time`, mark complete, or mark, un-mark and log single sets with `mark_sets`; `completed_at` says when the session was done) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
+| `tp_update_strength_workout` | Update a strength workout in place (move to another date, edit or remove single exercises, replace/append blocks, retitle, set `start_time`, mark complete, or mark, un-mark and log single sets with `mark_sets`; `completed_at` says when the session was done; `replace_completed_at` and `clear_completion` change or remove a completion made by hand) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
 | `tp_copy_strength_workout` | Copy a strength workout to a new date as a fresh plan |
 | `tp_delete_strength_workout` | Delete a strength workout by ID |
 | `tp_get_exercise_history` | Recent workouts that used one strength exercise, with prescribed vs executed sets |

@@ -1540,7 +1540,9 @@ TOOLS = [
                     "type": "boolean",
                     "default": False,
                     "description": (
-                        "Remove the workout's completion stamp, to undo a mark made by mistake. "
+                        "Remove the workout's completion time, to undo a mark made by mistake: it "
+                        "then no longer counts as completed and leaves the exercise history (a "
+                        "later mark stamps it afresh). Un-marking or removing sets never does this. "
                         "Sets keep their ticks and values: un-mark them with mark_sets in the "
                         "same call if they should go too. Refused for a completion from a device "
                         "recording. Not with mark_complete, completed_at, or marks that complete "

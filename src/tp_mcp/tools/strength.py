@@ -130,8 +130,14 @@ Update semantics (probed 2026-08-02, live API):
     An existing stamp is changed or removed only on request
     (`replace_completed_at`, `clear_completion`), and only when its source
     is one a person writes ("CompletedAsPlanned", "MobileExecution"). A
-    device recording's ("DeviceFile") belongs to the recording. Whether
-    TrainingPeaks accepts a cleared stamp has not been seen yet.
+    device recording's ("DeviceFile") belongs to the recording.
+    A CLEARED STAMP KEEPS ITS SOURCES (seen 2026-12-25). Sent null for all
+    five stamp fields, TrainingPeaks clears `startDateTime`,
+    `completedDateTime` and `executedDurationInSeconds` and keeps
+    `completionSource` and `structureCompletionSource` as they were. The
+    workout then drops out of the exercise history. So a workout counts
+    as completed here when it has a completion TIME; a source left
+    behind without one does not make it completed.
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -1058,7 +1064,9 @@ _STAMP_FIELDS = (
 
 
 def _has_stamp(doc: dict[str, Any]) -> bool:
-    return doc.get("completedDateTime") is not None or doc.get("completionSource") is not None
+    """Completed means: has a completion time. TrainingPeaks keeps the source
+    fields when a stamp is cleared, so a source alone says nothing."""
+    return doc.get("completedDateTime") is not None
 
 
 def _locked_completion(doc: dict[str, Any]) -> str | None:
@@ -1150,21 +1158,26 @@ def _stamp_completion(
     gave one; otherwise the moment of the call for a workout dated today,
     and for a workout dated an earlier day its own date at its planned start
     time (12:00 when it has none). It is not written when:
-      - the workout already has a completion time or source - a
-        device-synced one, or one completed in the app - which is left
-        exactly as it is;
+      - the workout already has a completion time - a device-synced
+        one, or one completed in the app - which is left exactly as it
+        is. A source with no time is what a cleared stamp leaves behind
+        and does not count, unless it is not a hand-made one;
       - the workout is dated after today (by this machine's clock), or has
         no usable date. Completing a workout that has not come round yet is
         something the apps have not been seen to do.
 
-    `source` is written to both source fields: "CompletedAsPlanned" for a
+    `source` is written to both source fields, replacing any left behind
+    by a cleared stamp: "CompletedAsPlanned" for a
     whole-workout mark (what the web app's "complete as planned" writes),
     "MobileExecution" for marks made set by set.
 
     Returns "written", "already_completed" or "other_day" (dated after today).
     """
-    if doc.get("completedDateTime") is not None or doc.get("completionSource") is not None:
+    if _has_stamp(doc):
         return "already_completed"
+    leftover = doc.get("completionSource")
+    if leftover is not None and leftover not in _EDITABLE_COMPLETION_SOURCES:
+        return "already_completed"  # not ours to write over, time or no time
     moment = (now or datetime.now()).replace(microsecond=0, tzinfo=None)
     prescribed = _iso_date(str(doc.get("prescribedDate") or "")[:10])
     if prescribed is None or prescribed > moment.date().isoformat():
@@ -1175,8 +1188,7 @@ def _stamp_completion(
         moment = _on_its_own_day(prescribed, doc.get("prescribedStartTime"))
     stamp = moment.isoformat()
     doc["completionSource"] = source
-    if doc.get("structureCompletionSource") is None:
-        doc["structureCompletionSource"] = source
+    doc["structureCompletionSource"] = source
     if doc.get("startDateTime") is None:
         doc["startDateTime"] = stamp
     doc["completedDateTime"] = stamp
@@ -1454,8 +1466,12 @@ async def tp_update_strength_workout(
             call. Only for a completion made by hand (on the web, in the
             mobile app or by this tool); one that comes from a device
             recording is refused.
-        clear_completion: Remove the workout's completion stamp, to undo a
-            mark made by mistake. The sets keep their ticks and values:
+        clear_completion: Remove the workout's completion time, to undo a
+            mark made by mistake: it then no longer counts as completed
+            and leaves the exercise history (TrainingPeaks keeps the
+            source labels; a later mark writes a fresh stamp). Un-marking
+            or removing sets never does this by itself. The sets keep
+            their ticks and values:
             un-mark them with mark_sets in the same call if they should go
             too. Refused for a completion that comes from a device
             recording. Not with mark_complete, completed_at, or marks that

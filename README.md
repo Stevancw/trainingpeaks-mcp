@@ -138,6 +138,8 @@ honoured exactly. They update a **threshold** (FTP / LTHR / threshold pace).
 | `tp_update_strength_workout` | Update a strength workout in place (move to another date, edit or remove single exercises, replace/append blocks, retitle, set `start_time`, mark complete, or mark, un-mark and log single sets with `mark_sets`; `completed_at` says when the session was done; `replace_completed_at` and `clear_completion` change or remove a completion made by hand) - preserves Garmin TSS and FIT files, so use this rather than delete-and-recreate on device-synced workouts |
 | `tp_copy_strength_workout` | Copy a strength workout to a new date as a fresh plan |
 | `tp_delete_strength_workout` | Delete a strength workout by ID |
+| `tp_unpair_strength_workout` | Un-pair the device recording from a strength workout (when it landed on the wrong entry) |
+| `tp_pair_strength_workout` | Pair a device recording with a strength workout that has none |
 | `tp_get_exercise_history` | Recent workouts that used one strength exercise, with prescribed vs executed sets |
 | `tp_get_custom_exercises` | List your own custom strength exercises |
 | `tp_get_exercise` | Get one exercise's detail: instructions, video, parameters, muscle groups |

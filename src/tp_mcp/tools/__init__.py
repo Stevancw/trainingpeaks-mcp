@@ -77,8 +77,10 @@ from tp_mcp.tools.strength import (
     tp_get_strength_summary,
     tp_get_strength_workout,
     tp_get_strength_workouts,
+    tp_pair_strength_workout,
     tp_save_custom_exercise,
     tp_search_exercises,
+    tp_unpair_strength_workout,
     tp_update_strength_workout,
 )
 from tp_mcp.tools.structure import tp_validate_structure
@@ -193,6 +195,8 @@ __all__ = [
     "tp_delete_strength_workout",
     "tp_update_strength_workout",
     "tp_copy_strength_workout",
+    "tp_unpair_strength_workout",
+    "tp_pair_strength_workout",
     "tp_get_custom_exercises",
     "tp_get_exercise",
     "tp_save_custom_exercise",

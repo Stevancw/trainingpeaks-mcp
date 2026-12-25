@@ -2298,3 +2298,173 @@ async def tp_get_exercise_history(exercise_id: str, limit: int = 10) -> dict[str
         for w in data or []
     ]
     return {"exercise_id": eid, "count": len(sessions), "sessions": sessions}
+
+
+# ── A device recording on the wrong entry: un-pair and pair ─────────────────
+#
+# Seen in the TrainingPeaks web app on 2026-12-25 (addresses from live
+# requests; method and body read from the app's code, so not yet proven by a
+# captured request):
+#   • un-pair → POST /rx/activity/v1/workouts/{id}/unpair     (no body)
+#   • pair    → POST /rx/activity/v1/workouts/pair
+#               {noFileWorkoutId, fileWorkoutId}
+# The fitness service's split/combine commands (tp_unpair_workout,
+# tp_pair_workout) do not know strength ids, hence separate tools.
+# A strength workout that carries a device recording has a `files` item,
+# `completionSource` "DeviceFile" and `eligibleForUnpair` true; one without
+# has `eligibleForUnpair` false.
+# WHAT A MOVE DID, done by hand in the web app and read back (2026-12-25):
+#   • the entry the recording LEFT went back to an untouched plan: its set
+#     ticks and executed values, its RPE and feel, both source fields and
+#     both times were gone. Its own ticks were lost, not moved;
+#   • the entry that RECEIVED it kept its own ticks and executed values and
+#     took `completionSource` "DeviceFile", the recording's start, end and
+#     duration, and the RPE and feel; its planned start time was cleared;
+#   • no new entry was left on the day.
+# What TrainingPeaks answers to each request is not known yet: the tools
+# return the shape of the answer (field names and kinds, no values) so the
+# first uses can tell us.
+
+
+async def _strength_command(
+    access: str, path: str, body: dict[str, Any] | None, what: str
+) -> tuple[Any, dict[str, Any] | None]:
+    """POST a command to the strength service. Returns (answer or None, error or None)."""
+    headers = _headers(access)
+    if body is None:
+        headers.pop("Content-Type", None)  # the app sends no body here
+    try:
+        async with httpx.AsyncClient(timeout=STRENGTH_TIMEOUT) as h:
+            r = await h.post(f"{STRENGTH_API_BASE}/rx/activity/v1/{path}", headers=headers, json=body)
+    except httpx.TimeoutException:
+        return None, _err(
+            "NETWORK_ERROR",
+            f"Strength {what} timed out. It may still have gone through: read the day again before retrying.",
+        )
+    except httpx.RequestError:
+        logger.exception("Network error on a strength %s", what)
+        return None, _err("NETWORK_ERROR", "A network error occurred.")
+    if r.status_code not in (200, 201, 204):
+        try:
+            errs = r.json().get("errors")
+        except Exception:
+            errs = None
+        if errs:
+            return None, _err("API_ERROR", f"Strength API rejected the {what}: {errs}")
+        return None, _map_status(r.status_code, r.text)
+    try:
+        return r.json(), None
+    except ValueError:
+        return None, None
+
+
+def _has_recording(doc: dict[str, Any]) -> bool:
+    return bool(doc.get("files"))
+
+
+async def tp_unpair_strength_workout(workout_id: str) -> dict[str, Any]:
+    """Un-pair the device recording from a strength workout.
+
+    For a recording that TrainingPeaks attached to the wrong strength entry of
+    a day: un-pair it here, then attach it to the right entry with
+    tp_pair_strength_workout. The strength counterpart of tp_unpair_workout.
+
+    The workout is read first and the call is refused when TrainingPeaks itself
+    says it cannot be un-paired (`eligibleForUnpair` false: it carries no
+    recording).
+
+    The entry the recording leaves goes back to an untouched plan: in the one
+    move seen, its set ticks and executed values, its RPE and feel were gone
+    afterwards. Read it first if they will need putting back.
+
+    Args:
+        workout_id: The strength workout that carries the recording.
+
+    Returns:
+        Dict with `unpaired: True` and `response_shape`, the field names and
+        kinds of what TrainingPeaks answered (no values). List the day with
+        tp_get_strength_workouts afterwards to see which entries now exist.
+    """
+    wid = _numeric_id(workout_id)
+    if not wid:
+        return _err("VALIDATION_ERROR", "workout_id must be a numeric id.")
+    async with TPClient() as client:
+        _, access, err = await _access(client)
+        if err or not access:
+            return err or _err("AUTH_INVALID", "No access token available. Re-authenticate.")
+        doc, err = await _exercise_call(access, "GET", f"workouts/{wid}", noun="strength workout")
+        if err:
+            return err
+        if not doc:
+            return _err("NOT_FOUND", "Strength workout not found.")
+        if doc.get("eligibleForUnpair") is False:
+            return _err(
+                "VALIDATION_ERROR",
+                f"Strength workout {wid} cannot be un-paired: TrainingPeaks marks it as not eligible "
+                "(it carries no device recording).",
+            )
+        answer, err = await _strength_command(access, f"workouts/{wid}/unpair", None, "un-pair")
+    if err:
+        return err
+    return {"unpaired": True, "workout_id": wid, "response_shape": _raw_shape(answer)}
+
+
+async def tp_pair_strength_workout(recorded_workout_id: str, planned_workout_id: str) -> dict[str, Any]:
+    """Pair a device recording with a strength workout that has none.
+
+    The strength counterpart of tp_pair_workout. Both workouts are read first;
+    the call is refused when the recorded one carries no recording or the
+    planned one already has one. In the one move seen, the receiving entry
+    kept its own ticks and executed values, took the recording's times, RPE
+    and feel, and lost its planned start time.
+
+    Args:
+        recorded_workout_id: The strength workout that carries the recording
+            (after tp_unpair_strength_workout, the entry holding it).
+        planned_workout_id: The strength workout that should receive it.
+
+    Returns:
+        Dict with `paired: True` and `response_shape`, the field names and
+        kinds of what TrainingPeaks answered (no values). List the day with
+        tp_get_strength_workouts afterwards: one of the two ids may be gone.
+    """
+    recorded = _numeric_id(recorded_workout_id)
+    planned = _numeric_id(planned_workout_id)
+    if not recorded:
+        return _err("VALIDATION_ERROR", "recorded_workout_id must be a numeric id.")
+    if not planned:
+        return _err("VALIDATION_ERROR", "planned_workout_id must be a numeric id.")
+    if recorded == planned:
+        return _err("VALIDATION_ERROR", "recorded_workout_id and planned_workout_id are the same workout.")
+    async with TPClient() as client:
+        _, access, err = await _access(client)
+        if err or not access:
+            return err or _err("AUTH_INVALID", "No access token available. Re-authenticate.")
+        for wid, role in ((recorded, "recorded"), (planned, "planned")):
+            doc, err = await _exercise_call(access, "GET", f"workouts/{wid}", noun="strength workout")
+            if err:
+                return err
+            if not doc:
+                return _err("NOT_FOUND", f"Strength workout {wid} not found.")
+            if role == "recorded" and not _has_recording(doc):
+                return _err(
+                    "VALIDATION_ERROR",
+                    f"Strength workout {wid} carries no device recording, so there is nothing to pair.",
+                )
+            if role == "planned" and _has_recording(doc):
+                return _err(
+                    "VALIDATION_ERROR",
+                    f"Strength workout {wid} already carries a device recording; un-pair that first.",
+                )
+        answer, err = await _strength_command(
+            access, "workouts/pair",
+            {"noFileWorkoutId": int(planned), "fileWorkoutId": int(recorded)}, "pair",
+        )
+    if err:
+        return err
+    return {
+        "paired": True,
+        "recorded_workout_id": recorded,
+        "planned_workout_id": planned,
+        "response_shape": _raw_shape(answer),
+    }

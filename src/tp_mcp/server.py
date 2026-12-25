@@ -97,6 +97,7 @@ from tp_mcp.tools import (
     tp_list_notes,
     tp_list_training_plans,
     tp_log_metrics,
+    tp_pair_strength_workout,
     tp_pair_workout,
     tp_refresh_auth,
     tp_remove_athletes_from_group,
@@ -106,6 +107,7 @@ from tp_mcp.tools import (
     tp_schedule_library_workout,
     tp_search_exercises,
     tp_set_workout_note,
+    tp_unpair_strength_workout,
     tp_unpair_workout,
     tp_update_equipment,
     tp_update_event,
@@ -1640,6 +1642,56 @@ TOOLS = [
         },
     ),
     Tool(
+        name="tp_unpair_strength_workout",
+        description=(
+            "Un-pair the device recording from a strength workout, for a recording that "
+            "TrainingPeaks attached to the wrong strength entry of a day; then attach it to "
+            "the right one with tp_pair_strength_workout. Strength ids only (from "
+            "tp_get_strength_workouts); endurance workouts use tp_unpair_workout. Refused when "
+            "TrainingPeaks marks the workout as not eligible (no recording on it). The entry "
+            "the recording leaves goes back to an untouched plan: its set ticks, executed "
+            "values, RPE and feel are removed, so read it first if they must be put back. Returns "
+            "response_shape, the field names of TrainingPeaks' answer without values. List the "
+            "day with tp_get_strength_workouts afterwards to see which entries now exist."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "workout_id": {
+                    "type": "string",
+                    "description": "The strength workout that carries the recording.",
+                },
+            },
+            "required": ["workout_id"],
+        },
+    ),
+    Tool(
+        name="tp_pair_strength_workout",
+        description=(
+            "Pair a device recording with a strength workout that has none. Strength ids only "
+            "(from tp_get_strength_workouts); endurance workouts use tp_pair_workout. Refused "
+            "when the recorded workout carries no recording or the planned one already has one. "
+            "The receiving workout keeps its own ticks and takes the recording's times, RPE and "
+            "feel; its planned start time may be cleared. "
+            "Returns response_shape, the field names of TrainingPeaks' answer without values. "
+            "List the day with tp_get_strength_workouts afterwards: one of the two ids may be gone."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "recorded_workout_id": {
+                    "type": "string",
+                    "description": "The strength workout that carries the device recording.",
+                },
+                "planned_workout_id": {
+                    "type": "string",
+                    "description": "The strength workout, without a recording, that should receive it.",
+                },
+            },
+            "required": ["recorded_workout_id", "planned_workout_id"],
+        },
+    ),
+    Tool(
         name="tp_get_exercise_history",
         description=(
             "Get the athlete's recent history for one strength exercise: the latest "
@@ -1873,6 +1925,8 @@ _DESTRUCTIVE_TOOLS = {
     "tp_delete_workout",
     "tp_delete_workout_file",
     "tp_remove_athletes_from_group",
+    # The entry the recording leaves loses its set ticks, executed values, RPE and feel.
+    "tp_unpair_strength_workout",
 }
 
 # Writes that append or create: repeating the call duplicates data. Updates,
@@ -2162,6 +2216,16 @@ async def _h_copy_strength(args):
 @_handler("tp_delete_strength_workout")
 async def _h_delete_strength(args):
     return await tp_delete_strength_workout(workout_id=args["workout_id"])
+
+@_handler("tp_unpair_strength_workout")
+async def _h_unpair_strength(args):
+    return await tp_unpair_strength_workout(workout_id=args["workout_id"])
+
+@_handler("tp_pair_strength_workout")
+async def _h_pair_strength(args):
+    return await tp_pair_strength_workout(
+        recorded_workout_id=args["recorded_workout_id"],
+        planned_workout_id=args["planned_workout_id"])
 
 @_handler("tp_get_exercise_history")
 async def _h_get_exercise_history(args):

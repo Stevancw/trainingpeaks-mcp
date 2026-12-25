@@ -35,8 +35,10 @@ from tp_mcp.tools.strength import (
     tp_get_strength_summary,
     tp_get_strength_workout,
     tp_get_strength_workouts,
+    tp_pair_strength_workout,
     tp_save_custom_exercise,
     tp_search_exercises,
+    tp_unpair_strength_workout,
     tp_update_strength_workout,
 )
 
@@ -2479,3 +2481,144 @@ class TestAfterAClear:
         assert body["completionSource"] == "DeviceFile"
         assert r["completion_stamp"] == "already_completed"
         assert "completed_at" not in r
+
+
+# ── a recording on the wrong strength entry: un-pair and pair ───────────────
+
+
+_RECORDED = {"id": "111", "eligibleForUnpair": True, "completionSource": "DeviceFile",
+             "files": [{"fileName": "a.fit", "isGarmin": True}]}
+_NO_RECORDING = {"id": "222", "eligibleForUnpair": False, "files": []}
+
+
+class TestUnpairStrength:
+    @pytest.mark.asyncio
+    async def test_it_posts_no_body_to_the_workouts_own_address(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}))
+        http.post.return_value = _resp(200, {"data": {"id": 111, "title": "a private title"}, "errors": {}})
+        r = await _with_api(http, tp_unpair_strength_workout, "111")
+        assert r["unpaired"] is True and r["workout_id"] == "111"
+        call = http.post.call_args
+        assert call.args[0].endswith("/rx/activity/v1/workouts/111/unpair")
+        assert call.kwargs["json"] is None
+        assert "Content-Type" not in call.kwargs["headers"]
+        assert call.kwargs["headers"]["Authorization"].startswith("Bearer ")
+        # Only the shape of the answer comes back, never its values.
+        assert set(r["response_shape"]["data"]) == {"id", "title"}
+        assert "a private title" not in repr(r)
+
+    @pytest.mark.asyncio
+    async def test_it_is_refused_when_trainingpeaks_says_not_eligible(self):
+        http = _request_http(_resp(200, {"data": dict(_NO_RECORDING)}))
+        r = await _with_api(http, tp_unpair_strength_workout, "222")
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "not eligible" in r["message"]
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_it_goes_ahead_when_the_flag_is_absent(self):
+        http = _request_http(_resp(200, {"data": {"id": "111"}}))
+        http.post.return_value = _resp(200, {"data": {}})
+        r = await _with_api(http, tp_unpair_strength_workout, "111")
+        assert r["unpaired"] is True
+        http.post.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_an_answer_with_no_body_is_fine(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}))
+        empty = _resp(204, None)
+        empty.json.side_effect = ValueError("no body")
+        http.post.return_value = empty
+        r = await _with_api(http, tp_unpair_strength_workout, "111")
+        assert r == {"unpaired": True, "workout_id": "111", "response_shape": None}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["../workouts/1", "12/34", "abc", "", " "])
+    async def test_a_non_numeric_id_makes_no_call(self, bad):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_unpair_strength_workout(bad)
+        assert r["error_code"] == "VALIDATION_ERROR"
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_missing_workout_is_not_found_and_nothing_is_sent(self):
+        http = _request_http(_resp(404, {}))
+        r = await _with_api(http, tp_unpair_strength_workout, "999")
+        assert r["error_code"] == "NOT_FOUND"
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_from_trainingpeaks_is_passed_on(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}))
+        http.post.return_value = _resp(400, {"errors": {"workout": ["cannot be unpaired"]}})
+        r = await _with_api(http, tp_unpair_strength_workout, "111")
+        assert r["error_code"] == "API_ERROR"
+        assert "cannot be unpaired" in r["message"]
+
+    @pytest.mark.asyncio
+    async def test_a_timeout_says_to_look_before_retrying(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}))
+        http.post.side_effect = httpx.ReadTimeout("slow")
+        r = await _with_api(http, tp_unpair_strength_workout, "111")
+        assert r["error_code"] == "NETWORK_ERROR"
+        assert "read the day again" in r["message"]
+
+
+class TestPairStrength:
+    @pytest.mark.asyncio
+    async def test_it_sends_both_ids_as_numbers_under_the_apps_field_names(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}), _resp(200, {"data": dict(_NO_RECORDING)}))
+        http.post.return_value = _resp(200, {"data": {"id": 222}})
+        r = await _with_api(http, tp_pair_strength_workout, "111", "222")
+        call = http.post.call_args
+        assert call.args[0].endswith("/rx/activity/v1/workouts/pair")
+        assert call.kwargs["json"] == {"noFileWorkoutId": 222, "fileWorkoutId": 111}
+        assert call.kwargs["headers"]["Content-Type"] == "application/json"
+        assert r["paired"] is True
+        assert r["recorded_workout_id"] == "111" and r["planned_workout_id"] == "222"
+        assert set(r["response_shape"]["data"]) == {"id"}
+
+    @pytest.mark.asyncio
+    async def test_it_is_refused_when_the_recorded_workout_has_no_recording(self):
+        http = _request_http(_resp(200, {"data": dict(_NO_RECORDING)}))
+        r = await _with_api(http, tp_pair_strength_workout, "222", "333")
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "carries no device recording" in r["message"]
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_it_is_refused_when_the_planned_workout_already_has_one(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}), _resp(200, {"data": dict(_RECORDED, id="444")}))
+        r = await _with_api(http, tp_pair_strength_workout, "111", "444")
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "already carries a device recording" in r["message"]
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("recorded,planned,fragment", [
+        ("111", "111", "same workout"),
+        ("abc", "222", "recorded_workout_id must be a numeric id"),
+        ("111", "../2", "planned_workout_id must be a numeric id"),
+        ("", "222", "recorded_workout_id must be a numeric id"),
+    ])
+    async def test_bad_ids_make_no_call(self, recorded, planned, fragment):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_pair_strength_workout(recorded, planned)
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert fragment in r["message"]
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_missing_planned_workout_is_not_found_and_nothing_is_sent(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}), _resp(404, {}))
+        r = await _with_api(http, tp_pair_strength_workout, "111", "999")
+        assert r["error_code"] == "NOT_FOUND"
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_from_trainingpeaks_is_passed_on(self):
+        http = _request_http(_resp(200, {"data": dict(_RECORDED)}), _resp(200, {"data": dict(_NO_RECORDING)}))
+        http.post.return_value = _resp(400, {"errors": {"fileWorkoutId": ["not a file workout"]}})
+        r = await _with_api(http, tp_pair_strength_workout, "111", "222")
+        assert r["error_code"] == "API_ERROR"
+        assert "not a file workout" in r["message"]

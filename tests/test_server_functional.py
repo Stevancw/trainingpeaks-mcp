@@ -117,8 +117,14 @@ class TestListTools:
             "tp_get_strength_summary",
             "tp_get_strength_workouts",
             "tp_get_strength_workout",
+            "tp_get_exercise_history",
             "tp_update_strength_workout",
+            "tp_copy_strength_workout",
             "tp_delete_strength_workout",
+            "tp_get_custom_exercises",
+            "tp_get_exercise",
+            "tp_save_custom_exercise",
+            "tp_delete_custom_exercise",
             "tp_list_training_plans",
             "tp_get_training_plan",
             "tp_get_training_plan_workouts",
@@ -162,6 +168,14 @@ class TestListTools:
         assert "structure" in props
         assert "structured_workout" in props
         assert "is_hidden" in props
+
+    @pytest.mark.asyncio
+    async def test_strength_schemas_declare_every_new_parameter(self):
+        """Clients silently drop arguments the schema does not declare."""
+        props = {t.name: t.input_schema["properties"] for t in await list_tools()}
+        assert {"date", "exercise_edits"} <= props["tp_update_strength_workout"].keys()
+        assert "counted from 1" in props["tp_update_strength_workout"]["exercise_edits"]["description"]
+        assert props["tp_search_exercises"]["include_custom"]["type"] == "boolean"
 
     @pytest.mark.asyncio
     async def test_mark_complete_description_says_it_stamps_the_workout(self):

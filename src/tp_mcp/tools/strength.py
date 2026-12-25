@@ -2302,9 +2302,8 @@ async def tp_get_exercise_history(exercise_id: str, limit: int = 10) -> dict[str
 
 # ── A device recording on the wrong entry: un-pair and pair ─────────────────
 #
-# Seen in the TrainingPeaks web app on 2026-12-25 (addresses from live
-# requests; method and body read from the app's code, so not yet proven by a
-# captured request):
+# Seen in the TrainingPeaks web app on 2026-12-25 and then run from these
+# tools against the live service the same day:
 #   • un-pair → POST /rx/activity/v1/workouts/{id}/unpair     (no body)
 #   • pair    → POST /rx/activity/v1/workouts/pair
 #               {noFileWorkoutId, fileWorkoutId}
@@ -2313,17 +2312,25 @@ async def tp_get_exercise_history(exercise_id: str, limit: int = 10) -> dict[str
 # A strength workout that carries a device recording has a `files` item,
 # `completionSource` "DeviceFile" and `eligibleForUnpair` true; one without
 # has `eligibleForUnpair` false.
-# WHAT A MOVE DID, done by hand in the web app and read back (2026-12-25):
-#   • the entry the recording LEFT went back to an untouched plan: its set
-#     ticks and executed values, its RPE and feel, both source fields and
-#     both times were gone. Its own ticks were lost, not moved;
-#   • the entry that RECEIVED it kept its own ticks and executed values and
-#     took `completionSource` "DeviceFile", the recording's start, end and
-#     duration, and the RPE and feel; its planned start time was cleared;
-#   • no new entry was left on the day.
-# What TrainingPeaks answers to each request is not known yet: the tools
-# return the shape of the answer (field names and kinds, no values) so the
-# first uses can tell us.
+# WHAT EACH REQUEST DOES (run from these tools on real entries, 2026-12-25):
+#   • UN-PAIR answers {originalWorkout, originalWorkoutSummary,
+#     deviceCompletedWorkout, deviceCompletedWorkoutSummary}, not wrapped in
+#     `data`. The original goes back to an untouched plan: every set
+#     `isComplete` false with no executed value, RPE and feel null, both
+#     sources and both times null, `files` empty, and its PLANNED START TIME
+#     null. The recording becomes a stand-alone entry with a NEW id:
+#     `complianceState` "Unplanned", no blocks, the `files` item,
+#     `completionSource` "DeviceFile", the recording's times, TSS, RPE and
+#     feel, and `eligibleForUnpair` false;
+#   • PAIR answers the merged workout document (as a detail read, not
+#     wrapped). The planned entry takes the recording and is COMPLETED AS
+#     PLANNED by TrainingPeaks itself: every set `isComplete` true with
+#     executed = prescribed, `completionSource` "DeviceFile",
+#     `structureCompletionSource` "CompletedAsPlanned", the recording's
+#     times, RPE and feel, `eligibleForUnpair` true. The stand-alone entry
+#     is gone. The planned start time stays null.
+# So after a move: put the planned start time back (start_time), and record
+# with mark_sets anything that was done differently from the plan.
 
 
 async def _strength_command(
@@ -2362,6 +2369,20 @@ def _has_recording(doc: dict[str, Any]) -> bool:
     return bool(doc.get("files"))
 
 
+def _unwrapped(answer: Any) -> dict[str, Any]:
+    """The body of a command's answer, with or without a `data` wrapper."""
+    if not isinstance(answer, dict):
+        return {}
+    inner = answer.get("data")
+    return inner if isinstance(inner, dict) else answer
+
+
+def _workout_id_of(doc: Any) -> str | None:
+    if isinstance(doc, dict) and doc.get("id") is not None:
+        return str(doc["id"])
+    return None
+
+
 async def tp_unpair_strength_workout(workout_id: str) -> dict[str, Any]:
     """Un-pair the device recording from a strength workout.
 
@@ -2373,17 +2394,20 @@ async def tp_unpair_strength_workout(workout_id: str) -> dict[str, Any]:
     says it cannot be un-paired (`eligibleForUnpair` false: it carries no
     recording).
 
-    The entry the recording leaves goes back to an untouched plan: in the one
-    move seen, its set ticks and executed values, its RPE and feel were gone
-    afterwards. Read it first if they will need putting back.
+    The entry the recording leaves goes back to an untouched plan: its set
+    ticks and executed values, its RPE and feel and its planned start time
+    are removed. Read it first if they will need putting back. The recording
+    becomes a stand-alone entry on the same day, with a new id, until it is
+    paired.
 
     Args:
         workout_id: The strength workout that carries the recording.
 
     Returns:
-        Dict with `unpaired: True` and `response_shape`, the field names and
-        kinds of what TrainingPeaks answered (no values). List the day with
-        tp_get_strength_workouts afterwards to see which entries now exist.
+        Dict with `unpaired: True`, `planned_workout_id` (the entry left
+        behind, now an untouched plan) and `recorded_workout_id` (the new
+        stand-alone entry that carries the recording: pass it to
+        tp_pair_strength_workout).
     """
     wid = _numeric_id(workout_id)
     if not wid:
@@ -2406,7 +2430,20 @@ async def tp_unpair_strength_workout(workout_id: str) -> dict[str, Any]:
         answer, err = await _strength_command(access, f"workouts/{wid}/unpair", None, "un-pair")
     if err:
         return err
-    return {"unpaired": True, "workout_id": wid, "response_shape": _raw_shape(answer)}
+    result: dict[str, Any] = {"unpaired": True, "workout_id": wid}
+    body = _unwrapped(answer)
+    original = _workout_id_of(body.get("originalWorkout"))
+    recorded = _workout_id_of(body.get("deviceCompletedWorkout"))
+    if original is not None:
+        result["planned_workout_id"] = original
+    if recorded is not None:
+        result["recorded_workout_id"] = recorded
+    else:
+        result["note"] = (
+            "TrainingPeaks did not say which entry now carries the recording; list the day "
+            "with tp_get_strength_workouts to find it."
+        )
+    return result
 
 
 async def tp_pair_strength_workout(recorded_workout_id: str, planned_workout_id: str) -> dict[str, Any]:
@@ -2414,9 +2451,12 @@ async def tp_pair_strength_workout(recorded_workout_id: str, planned_workout_id:
 
     The strength counterpart of tp_pair_workout. Both workouts are read first;
     the call is refused when the recorded one carries no recording or the
-    planned one already has one. In the one move seen, the receiving entry
-    kept its own ticks and executed values, took the recording's times, RPE
-    and feel, and lost its planned start time.
+    planned one already has one. TrainingPeaks completes the planned entry as
+    planned when it pairs: every set is ticked with executed = prescribed,
+    and it takes the recording's times, RPE and feel. The stand-alone
+    recorded entry is gone afterwards. Anything done differently from the
+    plan needs mark_sets afterwards, and a planned start time lost at the
+    un-pair needs start_time.
 
     Args:
         recorded_workout_id: The strength workout that carries the recording
@@ -2424,9 +2464,10 @@ async def tp_pair_strength_workout(recorded_workout_id: str, planned_workout_id:
         planned_workout_id: The strength workout that should receive it.
 
     Returns:
-        Dict with `paired: True` and `response_shape`, the field names and
-        kinds of what TrainingPeaks answered (no values). List the day with
-        tp_get_strength_workouts afterwards: one of the two ids may be gone.
+        Dict with `paired: True`, `workout_id` (the workout that now holds
+        both, as TrainingPeaks answered it), its `compliance_state` and
+        `completion_source`, and `removed_workout_id` (the stand-alone
+        recorded entry, which no longer exists).
     """
     recorded = _numeric_id(recorded_workout_id)
     planned = _numeric_id(planned_workout_id)
@@ -2462,9 +2503,12 @@ async def tp_pair_strength_workout(recorded_workout_id: str, planned_workout_id:
         )
     if err:
         return err
+    merged = _unwrapped(answer)
+    survivor = _workout_id_of(merged) or planned
     return {
         "paired": True,
-        "recorded_workout_id": recorded,
-        "planned_workout_id": planned,
-        "response_shape": _raw_shape(answer),
+        "workout_id": survivor,
+        "removed_workout_id": recorded if survivor != recorded else planned,
+        "compliance_state": merged.get("complianceState"),
+        "completion_source": merged.get("completionSource"),
     }

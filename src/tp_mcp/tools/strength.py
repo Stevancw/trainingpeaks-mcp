@@ -87,10 +87,18 @@ Update semantics (probed 2026-08-02, live API):
     and `executedDurationInSeconds` 0 on a workout with no prescribed duration.
     Without that stamp the apps show a workout dated TODAY as not done even
     though it reads back Compliant; past days are drawn from compliance alone,
-    so the same workout shows as done from the next day. `mark_complete`
-    therefore writes the stamp too, for a workout dated today and only when
-    none is there already (a device-synced workout keeps its own; a workout
-    dated another day is left alone). Not yet known: whether the app's
+    so the same workout shows as done from the next day. The stamp also
+    decides what TrainingPeaks counts as done elsewhere: the exercise
+    history (`analytics/{calendarId}/exercise/{id}`) lists only workouts
+    that carry a completion time (checked 2026-12-25). `mark_complete`
+    therefore writes the stamp too, when none is there already (a
+    device-synced workout keeps its own), for a workout dated today or
+    earlier. For an earlier day the stamp is still the moment of the call,
+    as in the apps: "complete as planned" on the web and a session in the
+    mobile app, each done on an entry dated the day before, both wrote the
+    time of the action (observed 2026-12-25), and the workout then appeared
+    in the exercise history. A workout dated after today is left alone.
+    Not yet known: whether the app's
     stamp is the athlete's local time or UTC (the observation was made at
     UTC+0); and what the app writes for `executedDurationInSeconds` when a
     duration is prescribed (the prescribed value is assumed here).
@@ -683,22 +691,26 @@ def _stamp_completion(doc: dict[str, Any], now: datetime | None = None) -> str:
 
     In-place. Flagging every set complete makes a workout Compliant, but the
     apps only show a workout dated today as done when it also carries this
-    workout-level stamp (see the module notes).
+    workout-level stamp, and TrainingPeaks' exercise history lists only
+    workouts that carry one (see the module notes).
 
-    The stamp is written only when it is needed and safe:
-      - a workout that already has a completion time or source - a
-        device-synced one, or one ticked in the app - is left exactly as it is;
-      - a workout dated any day other than today (by this machine's clock) is
-        left as it is. A past day already shows as done from compliance alone,
-        and a completion time on a different day from the workout's own date
-        is something the app has not been seen to write.
+    The stamp is the moment of the call, also for a workout dated an earlier
+    day: the apps write the time of the action there too. It is not written
+    when:
+      - the workout already has a completion time or source - a
+        device-synced one, or one completed in the app - which is left
+        exactly as it is;
+      - the workout is dated after today (by this machine's clock), or has
+        no usable date. Completing a workout that has not come round yet is
+        something the apps have not been seen to do.
 
-    Returns "written", "already_completed" or "other_day".
+    Returns "written", "already_completed" or "other_day" (dated after today).
     """
     if doc.get("completedDateTime") is not None or doc.get("completionSource") is not None:
         return "already_completed"
     moment = (now or datetime.now()).replace(microsecond=0, tzinfo=None)
-    if str(doc.get("prescribedDate") or "")[:10] != moment.date().isoformat():
+    prescribed = _iso_date(str(doc.get("prescribedDate") or "")[:10])
+    if prescribed is None or prescribed > moment.date().isoformat():
         return "other_day"
     stamp = moment.isoformat()
     doc["completionSource"] = _COMPLETED_AS_PLANNED
@@ -915,13 +927,14 @@ async def tp_update_strength_workout(
             adds them after the existing blocks.
         mark_complete: Mark every set complete and copy prescribed values into
             executed ones, so the workout reports real volume and compliance.
-            If the workout is dated today, also stamp the workout itself as
-            completed the way the TrainingPeaks apps do when a workout is
-            ticked, so it shows as done on the day. A workout dated another
-            day is not stamped (a past day already shows as done), and an
-            existing completion stamp is never changed. The result's
-            `completion_stamp` says which: "written", "other_day" or
-            "already_completed". "Today" is the date on the machine running
+            Also stamp the workout itself as completed the way the
+            TrainingPeaks apps do, so it shows as done on the day and counts
+            in the exercise history. The stamp is the time of the call, also
+            for a workout dated an earlier day. A workout dated after today
+            is not stamped, and an existing completion stamp is never
+            changed. The result's `completion_stamp` says which: "written",
+            "other_day" (dated after today) or "already_completed". "Today"
+            is the date on the machine running
             the server and the stamp is its clock time, so a server in a
             container on UTC should have TZ set to the athlete's time zone.
             Use when logging a session already performed. Existing executed

@@ -167,8 +167,9 @@ class TestListTools:
         tools = await list_tools()
         t = next(t for t in tools if t.name == "tp_update_strength_workout")
         text = t.input_schema["properties"]["mark_complete"]["description"]
-        assert "dated today" in text and "stamp the workout" in text
-        assert "another day is not stamped" in text
+        assert "stamp the workout" in text and "exercise history" in text
+        assert "also for a workout dated an earlier day" in text
+        assert "dated after today is not stamped" in text
         assert "left untouched" in text  # a device-synced stamp is kept
         assert "completion_stamp" in text
         assert "machine running the server" in text and "TZ" in text  # whose "today"

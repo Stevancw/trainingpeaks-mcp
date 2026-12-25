@@ -121,6 +121,8 @@ class TestListTools:
             "tp_update_strength_workout",
             "tp_copy_strength_workout",
             "tp_delete_strength_workout",
+            "tp_unpair_strength_workout",
+            "tp_pair_strength_workout",
             "tp_get_custom_exercises",
             "tp_get_exercise",
             "tp_save_custom_exercise",
@@ -283,6 +285,25 @@ class TestListTools:
         assert first["clear_completion"] is True and first["replace_completed_at"] is False
         assert second["replace_completed_at"] is True and second["clear_completion"] is False
         assert third["clear_completion"] is False and third["replace_completed_at"] is False
+
+    @pytest.mark.asyncio
+    async def test_strength_pair_and_unpair_are_advertised_and_reach_the_tools(self):
+        tools = {t.name: t for t in await list_tools()}
+        unpair, pair = tools["tp_unpair_strength_workout"], tools["tp_pair_strength_workout"]
+        assert unpair.input_schema["required"] == ["workout_id"]
+        assert pair.input_schema["required"] == ["recorded_workout_id", "planned_workout_id"]
+        assert "ticks" in unpair.description  # what the entry left behind loses
+        assert unpair.annotations.destructive_hint is True
+        assert pair.annotations.destructive_hint is False
+        for t in (unpair, pair):
+            assert "tp_get_strength_workouts" in t.description, t.name  # strength ids only
+        with patch("tp_mcp.server.tp_unpair_strength_workout", new=AsyncMock(return_value={"ok": True})) as u, \
+                patch("tp_mcp.server.tp_pair_strength_workout", new=AsyncMock(return_value={"ok": True})) as p:
+            await call_tool("tp_unpair_strength_workout", {"workout_id": "111"})
+            await call_tool("tp_pair_strength_workout",
+                            {"recorded_workout_id": "111", "planned_workout_id": "222"})
+        assert u.await_args.kwargs == {"workout_id": "111"}
+        assert p.await_args.kwargs == {"recorded_workout_id": "111", "planned_workout_id": "222"}
 
     @pytest.mark.asyncio
     async def test_strength_update_advertises_mark_sets(self):

@@ -248,6 +248,29 @@ class TestListTools:
         assert "is_hidden" in props
 
     @pytest.mark.asyncio
+    async def test_strength_update_advertises_mark_sets(self):
+        tools = await list_tools()
+        t = next(t for t in tools if t.name == "tp_update_strength_workout")
+        prop = t.input_schema["properties"]["mark_sets"]
+        assert prop["type"] == "array"
+        assert prop["items"]["required"] == ["block"]
+        assert set(prop["items"]["properties"]) == {
+            "block", "exercise", "sets", "first", "complete", "executed", "add"}
+        assert prop["items"]["properties"]["complete"]["type"] == "boolean"
+        assert "mark_sets" not in t.input_schema["required"]
+        for phrase in ("PART", "un-marks", "executed", "add", "stamps", "dry_run"):
+            assert phrase in prop["description"], phrase
+        assert "mark_sets" in t.description
+
+    @pytest.mark.asyncio
+    async def test_strength_update_mark_sets_reaches_the_tool(self):
+        with patch("tp_mcp.server.tp_update_strength_workout", new=AsyncMock(return_value={"ok": True})) as tool:
+            await call_tool("tp_update_strength_workout", {"workout_id": "1", "mark_sets": [{"block": 2, "first": 1}]})
+            await call_tool("tp_update_strength_workout", {"workout_id": "2", "title": "x"})
+        assert tool.await_args_list[0].kwargs["mark_sets"] == [{"block": 2, "first": 1}]
+        assert tool.await_args_list[1].kwargs["mark_sets"] is None
+
+    @pytest.mark.asyncio
     async def test_strength_schemas_declare_every_new_parameter(self):
         """Clients silently drop arguments the schema does not declare."""
         props = {t.name: t.input_schema["properties"] for t in await list_tools()}

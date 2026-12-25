@@ -11,6 +11,7 @@ import pytest
 from tp_mcp.client.http import APIResponse
 from tp_mcp.tools.strength import (
     _apply_exercise_edits,
+    _apply_set_marks,
     _blocks_as_input,
     _build_payload,
     _normalise_start_time,
@@ -18,6 +19,7 @@ from tp_mcp.tools.strength import (
     _fmt_workout_detail,
     _input_format,
     _min,
+    _plan_set_marks,
     _raw_shape,
     _stamp_completion,
     _validate_blocks,
@@ -1568,3 +1570,433 @@ class TestDetailExtras:
         http.get.side_effect = [_resp(200, {"data": _edits_doc()}), _resp(500, {}), _resp(404, {})]
         r = await _with_api(http, tp_get_strength_workout, "24373159")
         assert r["comments"] == [] and r["private_note"] is None
+
+
+# ── mark_sets: mark, un-mark and log single sets ─────────────────────────────
+
+
+def _a_set(prescribed="3", executed=None, complete=False):
+    return {
+        "id": "s", "isComplete": complete, "setOrigin": "Prescribed",
+        "parameterValues": [{"parameter": "Reps", "prescribedValue": prescribed, "executedValue": executed}],
+    }
+
+
+def _pair_doc(dated=None, **extra):
+    """Two single-exercise blocks: one set, then two sets. Nothing done yet."""
+    doc = _planned_doc(prescribedDate=dated or datetime.now().date().isoformat())
+    doc["blocks"] = [
+        {"id": "b1", "blockType": "SingleExercise", "isComplete": False,
+         "prescriptions": [{"id": "p1", "sets": [_a_set()]}]},
+        {"id": "b2", "blockType": "SingleExercise", "isComplete": False,
+         "prescriptions": [{"id": "p2", "sets": [_a_set(), _a_set()]}]},
+    ]
+    doc["snapshot"] = {"totalBlocks": 2, "completedBlocks": 0, "totalSets": 3, "completedSets": 0}
+    doc.update(extra)
+    return doc
+
+
+def _superset_blocks():
+    """One block with two exercises of two sets each."""
+    return [{"id": "b", "blockType": "Superset", "isComplete": False, "prescriptions": [
+        {"id": "pa", "sets": [_a_set(), _a_set()]},
+        {"id": "pb", "sets": [_a_set(), _a_set()]},
+    ]}]
+
+
+def _plan(blocks, selection):
+    plan, problem = _plan_set_marks(blocks, selection)
+    assert problem is None, problem
+    return plan
+
+
+_STAMP_KEYS = ("completionSource", "structureCompletionSource", "startDateTime", "completedDateTime")
+
+
+class TestPlanSetMarks:
+    def test_a_block_alone_means_every_set_in_it(self):
+        plan = _plan(_pair_doc()["blocks"], [{"block": 2}])
+        assert plan.complete == [(2, 1, 1), (2, 1, 2)]
+        assert plan.uncomplete == [] and plan.add == [] and plan.executed == {}
+
+    def test_sets_pick_positions_and_first_picks_the_first_n(self):
+        blocks = _pair_doc()["blocks"]
+        assert _plan(blocks, [{"block": 2, "sets": [2]}]).complete == [(2, 1, 2)]
+        assert _plan(blocks, [{"block": 2, "first": 1}]).complete == [(2, 1, 1)]
+        assert _plan(blocks, [{"block": 2, "first": 2}]).complete == [(2, 1, 1), (2, 1, 2)]
+
+    def test_several_items_are_combined_without_repeats(self):
+        blocks = _pair_doc()["blocks"]
+        plan = _plan(blocks, [{"block": 2, "sets": [1, 1]}, {"block": 1}, {"block": 2, "first": 1}])
+        assert plan.complete == [(1, 1, 1), (2, 1, 1)]
+
+    def test_exercise_narrows_a_block_with_several(self):
+        blocks = _superset_blocks()
+        assert _plan(blocks, [{"block": 1, "exercise": 2, "sets": [1]}]).complete == [(1, 2, 1)]
+        # Without exercise, the set numbers apply to every exercise in the block.
+        assert _plan(blocks, [{"block": 1, "sets": [1]}]).complete == [(1, 1, 1), (1, 2, 1)]
+
+    def test_complete_false_un_marks_the_chosen_sets(self):
+        plan = _plan(_pair_doc()["blocks"], [{"block": 2, "sets": [2], "complete": False}])
+        assert plan.uncomplete == [(2, 1, 2)]
+        assert plan.complete == []
+
+    def test_executed_values_are_kept_for_each_chosen_set_as_strings(self):
+        plan = _plan(_pair_doc()["blocks"], [{"block": 2, "first": 2, "executed": {"Reps": 8}}])
+        assert plan.complete == [(2, 1, 1), (2, 1, 2)]
+        assert plan.executed == {(2, 1, 1): {"Reps": "8"}, (2, 1, 2): {"Reps": "8"}}
+
+    def test_add_names_one_exercise_and_the_values_done(self):
+        assert _plan(_pair_doc()["blocks"], [{"block": 1, "add": {"Reps": 6}}]).add == [(1, 1, {"Reps": "6"})]
+        # A block with several exercises needs to be told which one.
+        assert "say which one" in _plan_set_marks(_superset_blocks(), [{"block": 1, "add": {"Reps": 6}}])[1]
+        plan = _plan(_superset_blocks(), [{"block": 1, "exercise": 2, "add": {"Reps": 6}}])
+        assert plan.add == [(1, 2, {"Reps": "6"})]
+        assert plan.complete == []
+
+    @pytest.mark.parametrize("selection,fragment", [
+        (None, "non-empty list"),
+        ([], "non-empty list"),
+        ({"block": 1}, "non-empty list"),
+        (["block 1"], "must be an object"),
+        ([{"blok": 1}], "unknown key"),
+        ([{"block": 1, "set": [1]}], "unknown key"),
+        ([{}], "block must be a whole number"),
+        ([{"block": 0}], "block must be a whole number"),
+        ([{"block": True}], "block must be a whole number"),
+        ([{"block": "1"}], "block must be a whole number"),
+        ([{"block": 3}], "block 3 does not exist; the workout has 2 block(s)"),
+        ([{"block": 1, "exercise": 2}], "block 1 has 1 exercise(s); exercise 2 does not exist"),
+        ([{"block": 1, "exercise": 0}], "exercise must be a whole number"),
+        ([{"block": 2, "sets": []}], "sets must be a list of set numbers"),
+        ([{"block": 2, "sets": [0]}], "sets must be a list of set numbers"),
+        ([{"block": 2, "sets": "1"}], "sets must be a list of set numbers"),
+        ([{"block": 2, "sets": [3]}], "block 2, exercise 1 has 2 set(s); set 3 does not exist"),
+        ([{"block": 2, "first": 3}], "has 2 set(s); first 3 is too many"),
+        ([{"block": 2, "first": 0}], "first must be a whole number"),
+        ([{"block": 2, "sets": [1], "first": 1}], "sets or first, not both"),
+        ([{"block": 2, "complete": "no"}], "complete must be true or false"),
+        ([{"block": 2, "complete": False, "executed": {"Reps": 8}}], "executed values go with completed sets"),
+        ([{"block": 2, "executed": {}}], "executed must be a non-empty map"),
+        ([{"block": 2, "executed": [8]}], "executed must be a non-empty map"),
+        ([{"block": 2, "executed": {"Repz": 8}}], "unknown parameter(s) ['Repz']"),
+        ([{"block": 2, "executed": {"Reps": None}}], "value for Reps must be a number"),
+        ([{"block": 2, "executed": {"Reps": True}}], "value for Reps must be a number"),
+        ([{"block": 2, "executed": {"Reps": " "}}], "value for Reps must be a number"),
+        ([{"block": 2, "executed": {"WeightKg": 50}}], "set 1 has no ['WeightKg']; it has ['Reps']"),
+        ([{"block": 2, "add": {"Reps": 6}, "sets": [1]}], "add stands alone"),
+        ([{"block": 2, "add": {"Reps": 6}, "complete": True}], "add stands alone"),
+        ([{"block": 2, "add": {"WeightKg": 50}}], "does not use ['WeightKg']; it uses ['Reps']"),
+        ([{"block": 2, "add": {}}], "add must be a non-empty map"),
+        ([{"block": 2, "sets": [1]}, {"block": 2, "first": 1, "complete": False}], "both completed and un-completed"),
+    ])
+    def test_a_bad_selection_is_explained_and_changes_nothing(self, selection, fragment):
+        blocks = _pair_doc()["blocks"]
+        before = repr(blocks)
+        plan, problem = _plan_set_marks(blocks, selection)
+        assert plan is None
+        assert fragment in problem
+        assert repr(blocks) == before
+
+    def test_a_block_without_sets_is_refused(self):
+        blocks = [{"id": "b", "prescriptions": [{"id": "p", "sets": []}]}]
+        assert "has no sets" in _plan_set_marks(blocks, [{"block": 1}])[1]
+        assert "has no exercises" in _plan_set_marks([{"id": "b", "prescriptions": []}], [{"block": 1}])[1]
+        assert "has no planned parameters" in _plan_set_marks(blocks, [{"block": 1, "add": {"Reps": 6}}])[1]
+
+
+class TestApplySetMarks:
+    def _apply(self, blocks, selection):
+        return _apply_set_marks(blocks, _plan(blocks, selection))
+
+    def test_only_the_chosen_set_is_flagged_and_the_block_stays_open(self):
+        blocks = _pair_doc()["blocks"]
+        report = self._apply(blocks, [{"block": 2, "sets": [1]}])
+        first, second = blocks[1]["prescriptions"][0]["sets"]
+        assert first["isComplete"] is True
+        assert first["parameterValues"][0]["executedValue"] == "3"
+        assert second["isComplete"] is False
+        assert second["parameterValues"][0]["executedValue"] is None
+        assert blocks[1]["isComplete"] is False
+        assert blocks[0]["isComplete"] is False  # the other block is untouched
+        assert blocks[0]["prescriptions"][0]["sets"][0]["isComplete"] is False
+        assert report == {"marked_sets": [{"block": 2, "exercise": 1, "sets": [1]}]}
+
+    def test_a_block_closes_when_its_last_set_is_done(self):
+        blocks = _pair_doc()["blocks"]
+        self._apply(blocks, [{"block": 2, "sets": [1]}])
+        report = self._apply(blocks, [{"block": 2}])
+        assert blocks[1]["isComplete"] is True
+        assert report == {"marked_sets": [{"block": 2, "exercise": 1, "sets": [2]}]}  # set 1 was already done
+
+    def test_an_executed_value_already_there_is_kept(self):
+        blocks = _pair_doc()["blocks"]
+        blocks[0]["prescriptions"][0]["sets"][0] = _a_set(prescribed="10", executed="7")
+        self._apply(blocks, [{"block": 1}])
+        assert blocks[0]["prescriptions"][0]["sets"][0]["parameterValues"][0]["executedValue"] == "7"
+        assert blocks[0]["isComplete"] is True
+
+    def test_given_executed_values_are_recorded_in_place_of_the_prescribed_ones(self):
+        blocks = _pair_doc()["blocks"]
+        report = self._apply(blocks, [{"block": 2, "sets": [1], "executed": {"Reps": 2}}])
+        first, second = blocks[1]["prescriptions"][0]["sets"]
+        assert first["isComplete"] is True
+        assert first["parameterValues"][0]["executedValue"] == "2"
+        assert first["parameterValues"][0]["prescribedValue"] == "3"  # the plan is not rewritten
+        assert second["isComplete"] is False
+        assert second["parameterValues"][0]["executedValue"] is None
+        assert report == {"marked_sets": [{"block": 2, "exercise": 1, "sets": [1]}]}
+
+    def test_a_given_executed_value_replaces_one_already_logged(self):
+        blocks = _pair_doc()["blocks"]
+        blocks[0]["prescriptions"][0]["sets"][0] = _a_set(prescribed="10", executed="7", complete=True)
+        report = self._apply(blocks, [{"block": 1, "executed": {"Reps": 9}}])
+        assert blocks[0]["prescriptions"][0]["sets"][0]["parameterValues"][0]["executedValue"] == "9"
+        assert report == {"marked_sets": []}  # it was complete already
+
+    def test_un_marking_clears_the_flag_and_keeps_the_executed_value(self):
+        """As the mobile app does (observed 2026-12-25)."""
+        blocks = _pair_doc()["blocks"]
+        self._apply(blocks, [{"block": 2}])
+        assert blocks[1]["isComplete"] is True
+        report = self._apply(blocks, [{"block": 2, "sets": [2], "complete": False}])
+        first, second = blocks[1]["prescriptions"][0]["sets"]
+        assert second["isComplete"] is False
+        assert second["parameterValues"][0]["executedValue"] == "3"
+        assert first["isComplete"] is True
+        assert blocks[1]["isComplete"] is False
+        assert report == {"marked_sets": [], "unmarked_sets": [{"block": 2, "exercise": 1, "sets": [2]}]}
+
+    def test_un_marking_a_set_that_was_not_done_reports_nothing(self):
+        blocks = _pair_doc()["blocks"]
+        before = repr(blocks)
+        assert self._apply(blocks, [{"block": 2, "complete": False}]) == {"marked_sets": [], "unmarked_sets": []}
+        assert repr(blocks) == before
+
+    def test_an_added_set_is_executed_only_and_marked_as_added(self):
+        """The shape the mobile app writes for a set added during a session."""
+        blocks = _pair_doc()["blocks"]
+        report = self._apply(blocks, [{"block": 1, "add": {"Reps": 6}}])
+        planned, added = blocks[0]["prescriptions"][0]["sets"]
+        assert planned["isComplete"] is False
+        assert planned["parameterValues"][0]["executedValue"] is None
+        assert added["setOrigin"] == "AddedDuringExecution"
+        assert added["isComplete"] is True
+        (value,) = added["parameterValues"]
+        assert value["parameter"] == "Reps"
+        assert value["prescribedValue"] is None
+        assert value["executedValue"] == "6"
+        assert value["inputFormat"] == "Integer"
+        assert added["id"] != planned["id"] and value["id"]
+        assert blocks[0]["isComplete"] is False  # the planned set is still open
+        assert report == {"marked_sets": [], "added_sets": [{"block": 1, "exercise": 1, "set": 2}]}
+        # The read tells an added set from a planned one.
+        assert _fmt_set(added) == {"prescribed": {}, "executed": {"Reps": "6"}, "complete": True, "added": True}
+        assert "added" not in _fmt_set(planned)
+
+    def test_marks_and_an_added_set_in_one_call_use_the_positions_before_the_call(self):
+        blocks = _pair_doc()["blocks"]
+        report = self._apply(blocks, [{"block": 2, "add": {"Reps": 1}}, {"block": 2}])
+        sets = blocks[1]["prescriptions"][0]["sets"]
+        assert len(sets) == 3 and all(s["isComplete"] for s in sets)
+        assert report == {
+            "marked_sets": [{"block": 2, "exercise": 1, "sets": [1, 2]}],
+            "added_sets": [{"block": 2, "exercise": 1, "set": 3}],
+        }
+        assert blocks[1]["isComplete"] is True
+
+
+class TestUpdateMarkSets:
+    async def _run(self, http, **kwargs):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            mtp.return_value.__aenter__.return_value = _mock_tp_client()
+            with patch("tp_mcp.tools.strength.httpx.AsyncClient") as mh:
+                mh.return_value.__aenter__.return_value = http
+                return await tp_update_strength_workout(**kwargs)
+
+    @pytest.mark.asyncio
+    async def test_one_of_two_rounds_is_marked_and_the_workout_is_stamped(self):
+        """The mobile app stamps a part-done session too (observed 2026-12-25)."""
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "first": 1}])
+        body = _posted(http)
+        first, second = body["blocks"][1]["prescriptions"][0]["sets"]
+        assert first["isComplete"] is True and second["isComplete"] is False
+        assert body["blocks"][1]["isComplete"] is False
+        assert body["blocks"][0]["prescriptions"][0]["sets"][0]["isComplete"] is False
+        assert body["snapshot"]["completedSets"] == 1
+        assert body["snapshot"]["completedBlocks"] == 0
+        assert body["completionSource"] == body["structureCompletionSource"] == "MobileExecution"
+        assert body["startDateTime"] == body["completedDateTime"]
+        assert body["completedDateTime"][:10] == body["prescribedDate"]
+        assert r["changed"] == ["mark_sets", "completion stamp"]
+        assert r["marked_sets"] == [{"block": 2, "exercise": 1, "sets": [1]}]
+        assert "unmarked_sets" not in r and "added_sets" not in r
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_one_exercise_done_and_the_other_not(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 1}])
+        body = _posted(http)
+        assert body["blocks"][0]["isComplete"] is True
+        assert body["blocks"][1]["isComplete"] is False
+        assert body["snapshot"]["completedSets"] == 1
+        assert body["snapshot"]["completedBlocks"] == 1
+        assert r["marked_sets"] == [{"block": 1, "exercise": 1, "sets": [1]}]
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_a_part_mark_on_a_past_day_is_stamped_with_the_time_of_the_call(self):
+        http = _mock_get_then_post(_pair_doc(dated="2020-01-01"))
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 1}])
+        body = _posted(http)
+        assert body["prescribedDate"] == "2020-01-01"
+        assert body["completionSource"] == "MobileExecution"
+        assert body["completedDateTime"][:10] == datetime.now().date().isoformat()
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_a_workout_dated_after_today_is_marked_but_not_stamped(self):
+        http = _mock_get_then_post(_pair_doc(dated="2999-01-01"))
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 1}, {"block": 2}])
+        body = _posted(http)
+        for key in _STAMP_KEYS:
+            assert body[key] is None, key
+        assert body["snapshot"]["completedSets"] == 3
+        assert r["changed"] == ["mark_sets"]
+        assert r["completion_stamp"] == "other_day"
+
+    @pytest.mark.asyncio
+    async def test_an_existing_stamp_is_left_exactly_as_it_is(self):
+        stamped = {"completionSource": "CompletedAsPlanned", "structureCompletionSource": "CompletedAsPlanned",
+                   "startDateTime": "2026-12-23T09:00:00", "completedDateTime": "2026-12-23T09:00:00"}
+        http = _mock_get_then_post(_pair_doc(**stamped))
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "sets": [2]}])
+        body = _posted(http)
+        for key, value in stamped.items():
+            assert body[key] == value, key
+        assert r["changed"] == ["mark_sets"]
+        assert r["completion_stamp"] == "already_completed"
+
+    @pytest.mark.asyncio
+    async def test_un_marking_never_writes_or_removes_a_stamp(self):
+        stamped = {"completionSource": "MobileExecution", "structureCompletionSource": "MobileExecution",
+                   "startDateTime": "2026-12-23T09:00:00", "completedDateTime": "2026-12-23T09:00:11"}
+        doc = _pair_doc(**stamped)
+        doc["blocks"][1]["prescriptions"][0]["sets"][0] = _a_set(executed="3", complete=True)
+        http = _mock_get_then_post(doc)
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "sets": [1], "complete": False}])
+        body = _posted(http)
+        for key, value in stamped.items():
+            assert body[key] == value, key
+        a_set = body["blocks"][1]["prescriptions"][0]["sets"][0]
+        assert a_set["isComplete"] is False
+        assert a_set["parameterValues"][0]["executedValue"] == "3"
+        assert body["snapshot"]["completedSets"] == 0
+        assert r["changed"] == ["mark_sets"]
+        assert r["marked_sets"] == []
+        assert r["unmarked_sets"] == [{"block": 2, "exercise": 1, "sets": [1]}]
+        assert "completion_stamp" not in r
+
+        # And on a workout with no stamp, un-marking writes none.
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "complete": False}])
+        for key in _STAMP_KEYS:
+            assert _posted(http)[key] is None, key
+        assert "completion_stamp" not in r
+
+    @pytest.mark.asyncio
+    async def test_values_done_differently_reach_the_saved_workout(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(
+            http, workout_id="46088866",
+            mark_sets=[{"block": 2, "sets": [1], "executed": {"Reps": 2}}, {"block": 2, "sets": [2]}],
+        )
+        first, second = _posted(http)["blocks"][1]["prescriptions"][0]["sets"]
+        assert [pv["executedValue"] for pv in first["parameterValues"]] == ["2"]
+        assert [pv["prescribedValue"] for pv in first["parameterValues"]] == ["3"]
+        assert [pv["executedValue"] for pv in second["parameterValues"]] == ["3"]
+        assert r["marked_sets"] == [{"block": 2, "exercise": 1, "sets": [1, 2]}]
+
+    @pytest.mark.asyncio
+    async def test_an_added_set_reaches_the_saved_workout_and_the_counts(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 1, "add": {"Reps": 6}}])
+        body = _posted(http)
+        planned, added = body["blocks"][0]["prescriptions"][0]["sets"]
+        assert added["setOrigin"] == "AddedDuringExecution" and added["isComplete"] is True
+        assert planned["isComplete"] is False
+        assert body["snapshot"]["totalSets"] == 4
+        assert body["snapshot"]["completedSets"] == 1
+        assert body["completionSource"] == "MobileExecution"
+        assert r["changed"] == ["mark_sets", "completion stamp"]
+        assert r["marked_sets"] == []
+        assert r["added_sets"] == [{"block": 1, "exercise": 1, "set": 2}]
+        assert r["completion_stamp"] == "written"
+
+    @pytest.mark.asyncio
+    async def test_marking_sets_already_done_reports_nothing_new_but_gives_a_missing_stamp(self):
+        doc = _pair_doc()
+        doc["blocks"][1]["prescriptions"][0]["sets"][0] = _a_set(executed="3", complete=True)
+        http = _mock_get_then_post(doc)
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "first": 1}])
+        assert r["marked_sets"] == []
+        assert r["completion_stamp"] == "written"
+        assert _posted(http)["completionSource"] == "MobileExecution"
+
+    @pytest.mark.asyncio
+    async def test_dry_run_lists_the_sets_and_writes_nothing(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(
+            http, workout_id="46088866", dry_run=True,
+            mark_sets=[{"block": 2, "first": 1}, {"block": 1, "add": {"Reps": 6}}],
+        )
+        assert r["dry_run"] is True
+        assert r["marked_sets"] == [{"block": 2, "exercise": 1, "sets": [1]}]
+        assert r["added_sets"] == [{"block": 1, "exercise": 1, "set": 2}]
+        assert r["sets_before"] == 3 and r["sets_after"] == 4
+        assert r["completion_stamp"] == "written"
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_bad_selection_is_refused_and_nothing_is_written(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_sets=[{"block": 2, "sets": [3]}])
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "set 3 does not exist" in r["message"]
+        http.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cannot_be_combined_with_mark_complete(self):
+        with patch("tp_mcp.tools.strength.TPClient") as mtp:
+            r = await tp_update_strength_workout(
+                workout_id="1", mark_complete=True, mark_sets=[{"block": 1}],
+            )
+        assert r["error_code"] == "VALIDATION_ERROR"
+        assert "not both" in r["message"]
+        mtp.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_positions_refer_to_the_blocks_after_a_replace_in_the_same_call(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", blocks=_BLOCKS, mark_sets=[{"block": 1, "first": 1}])
+        body = _posted(http)
+        assert len(body["blocks"]) == 1  # replaced by _BLOCKS: one block, two sets
+        first, second = body["blocks"][0]["prescriptions"][0]["sets"]
+        assert first["isComplete"] is True and not second.get("isComplete")
+        assert r["changed"] == ["blocks (replace)", "mark_sets", "completion stamp"]
+
+    @pytest.mark.asyncio
+    async def test_mark_complete_still_writes_the_whole_workout_source(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", mark_complete=True)
+        assert _posted(http)["completionSource"] == "CompletedAsPlanned"
+        assert "marked_sets" not in r
+
+    @pytest.mark.asyncio
+    async def test_other_updates_are_unchanged(self):
+        http = _mock_get_then_post(_pair_doc())
+        r = await self._run(http, workout_id="46088866", title="Renamed")
+        assert r["changed"] == ["title"]
+        assert "marked_sets" not in r and "completion_stamp" not in r

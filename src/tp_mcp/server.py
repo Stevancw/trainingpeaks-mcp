@@ -1445,7 +1445,8 @@ TOOLS = [
         description=(
             "Update an existing strength workout in place: move it to another date, "
             "edit or remove single exercises (exercise_edits), replace or append blocks, "
-            "retitle, set the start time, or mark it complete. Preserves everything else, including "
+            "retitle, set the start time, mark it complete, or mark, un-mark and log single "
+            "sets (mark_sets). Preserves everything else, including "
             "Garmin-derived TSS and the attached FIT file — so this is the correct "
             "way to fill in a device-synced workout that arrived with no structure. "
             "Never delete-and-recreate for that: exercise detail is rebuildable, "
@@ -1494,10 +1495,13 @@ TOOLS = [
                     "type": "boolean",
                     "description": (
                         "Mark every set complete and copy prescribed values into executed "
-                        "ones, so the workout reports real volume. If the workout is dated "
-                        "today, also stamp the workout itself as completed (as the "
-                        "TrainingPeaks apps do on a tick) so it shows as done on the day; a "
-                        "workout dated another day is not stamped, and an existing "
+                        "ones, so the workout reports real volume. Also stamp the workout "
+                        "itself as completed (as the TrainingPeaks apps do), so it shows as "
+                        "done on the day and counts in the exercise history. The completion "
+                        "time is completed_at when given; otherwise the time of the call for "
+                        "a workout dated today, and for a workout dated an earlier day its "
+                        "own date at its planned start time (12:00 if none). A "
+                        "workout dated after today is not stamped, and an existing "
                         "completion stamp is left untouched. The result's completion_stamp "
                         "says which. 'Today' is the date on the machine running the server "
                         "and the stamp is its clock time, so in a container on UTC set TZ "
@@ -1509,6 +1513,64 @@ TOOLS = [
                     "description": (
                         "Report what would change without writing, including the resolved "
                         "exercise titles and set counts."
+                    ),
+                },
+                "completed_at": {
+                    "type": "string",
+                    "description": (
+                        "When the session was actually done, with mark_complete or mark_sets: "
+                        "'YYYY-MM-DDTHH:MM', or 'HH:MM' for that time on the workout's own date, "
+                        "in the athlete's local time. Use it when logging afterwards (e.g. he "
+                        "trained at 15:00 yesterday). It becomes the completion time when a "
+                        "stamp is written; a workout that already has one keeps it."
+                    ),
+                },
+                "mark_sets": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "block": {"type": "integer", "description": "Block number, from 1."},
+                            "exercise": {
+                                "type": "integer",
+                                "description": "Exercise number within the block, from 1. Omit for all.",
+                            },
+                            "sets": {
+                                "type": "array",
+                                "items": {"type": "integer"},
+                                "description": "Set numbers, from 1. Omit for all sets.",
+                            },
+                            "first": {"type": "integer", "description": "The first N sets, in place of sets."},
+                            "complete": {
+                                "type": "boolean",
+                                "description": "false un-marks the chosen sets (default true).",
+                            },
+                            "executed": {
+                                "type": "object",
+                                "description": "Values actually done on the chosen sets, e.g. {Reps: 8}.",
+                            },
+                            "add": {
+                                "type": "object",
+                                "description": "One extra done set for a single exercise, e.g. {Reps: 6}.",
+                            },
+                        },
+                        "required": ["block"],
+                    },
+                    "description": (
+                        "Mark, un-mark or log single sets, when only PART of the workout was done "
+                        "or it was done differently. Each item picks sets by position, counting "
+                        "from 1 as tp_get_strength_workout lists them: {block: 1} is every set in "
+                        "block 1; {block: 2, sets: [1]} its first set; {block: 2, first: 2} its "
+                        "first two; add exercise: N for one exercise in a block with several. By "
+                        "default the chosen sets are flagged complete with executed = prescribed "
+                        "where blank. executed: {Reps: 8} records those values instead. complete: "
+                        "false un-marks the sets and keeps their executed values. add: {Reps: 6} "
+                        "appends one extra done set, one that was not planned, to a single "
+                        "exercise. Nothing else is touched. Completing or adding a set also stamps "
+                        "the workout as completed if it has no stamp yet (as the mobile app does "
+                        "even for a part-done session; see completion_stamp); un-marking never "
+                        "removes a stamp. Not with mark_complete. Use dry_run to check the "
+                        "addressing."
                     ),
                 },
             },
@@ -2052,7 +2114,9 @@ async def _h_update_strength(args):
         dry_run=bool(args.get("dry_run", False)),
         date=args.get("date"),
         exercise_edits=args.get("exercise_edits"),
-        start_time=args.get("start_time"))
+        start_time=args.get("start_time"),
+        mark_sets=args.get("mark_sets"),
+        completed_at=args.get("completed_at"))
 
 @_handler("tp_copy_strength_workout")
 async def _h_copy_strength(args):

@@ -87,18 +87,46 @@ Update semantics (probed 2026-08-02, live API):
     and `executedDurationInSeconds` 0 on a workout with no prescribed duration.
     Without that stamp the apps show a workout dated TODAY as not done even
     though it reads back Compliant; past days are drawn from compliance alone,
-    so the same workout shows as done from the next day. `mark_complete`
-    therefore writes the stamp too, for a workout dated today and only when
-    none is there already (a device-synced workout keeps its own; a workout
-    dated another day is left alone). Not yet known: whether the app's
+    so the same workout shows as done from the next day. The stamp also
+    decides what TrainingPeaks counts as done elsewhere: the exercise
+    history (`analytics/{calendarId}/exercise/{id}`) lists only workouts
+    that carry a completion time (checked 2026-12-25). `mark_complete`
+    therefore writes the stamp too, when none is there already (a
+    device-synced workout keeps its own), for a workout dated today or
+    earlier. The apps write the time of the action, also on an earlier day:
+    "complete as planned" on the web and a session in the mobile app, each
+    done on an entry dated the day before, both wrote the time of the action
+    (observed 2026-12-25), and the workout then appeared in the exercise
+    history. This tool is used to log a session after the event, so it
+    writes when the session was done instead: `completed_at` when the
+    caller gives it; otherwise the time of the call for a workout dated
+    today, and for an earlier day the workout's own date at its planned
+    start time (12:00 when it has none) - the same shape as a tick made on
+    the day itself. A workout dated after today is left alone.
+    WHAT EACH APP WRITES (observed 2026-12-25). The web app can only
+    complete a whole workout as planned: both sources "CompletedAsPlanned",
+    start = completed, every set complete with executed = prescribed. Its
+    edit screen changes the PLAN (prescribed values, sets with `setOrigin`
+    "Prescribed"), not the execution. The mobile app runs a session set by
+    set and writes both sources "MobileExecution" with start and completed
+    as the span of the session, even when only some sets were ticked (the
+    workout then reads NonCompliant and shows orange). Un-ticking a set
+    there clears its `isComplete` and KEEPS its executed values and the
+    workout's stamp. A set added during the session is `setOrigin`
+    "AddedDuringExecution" with `prescribedValue` null and an executed
+    value. A block's `isComplete` is false while any of its sets is not
+    complete. `mark_sets` writes these same shapes; from this tool start and
+    completed are the same moment, since there is no session to time.
+    Not yet known: whether the app's
     stamp is the athlete's local time or UTC (the observation was made at
     UTC+0); and what the app writes for `executedDurationInSeconds` when a
     duration is prescribed (the prescribed value is assumed here).
     "Today" and the stamp both come from this machine's clock. Where the
     server runs in another time zone from the athlete (a container on UTC,
     say), the date test can be a day out near midnight and the stamp is off
-    by the difference: set TZ. A time zone or a completion time supplied by
-    the caller would remove that dependence.
+    by the difference: set TZ. A completion time given by the caller
+    (`completed_at`) is written as given, which removes that dependence
+    for the stamp; the date test still uses this machine's clock.
   • Sets carry an undocumented `setOrigin` field; it round-trips harmlessly.
 
 This tool is intentionally unit-agnostic: it passes through whatever weight
@@ -111,10 +139,12 @@ import json
 import logging
 import re
 import uuid
+from dataclasses import dataclass, field
 from datetime import date as _date
-from datetime import datetime
+from datetime import datetime, timedelta
+from datetime import time as _time
 from functools import lru_cache
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx
 
@@ -675,35 +705,356 @@ def _mark_complete(blocks: list[dict[str, Any]]) -> None:
                         pv["executedValue"] = pv.get("prescribedValue")
 
 
+_MARK_SETS_KEYS = {"block", "exercise", "sets", "first", "complete", "executed", "add"}
+_ADDED_DURING_EXECUTION = "AddedDuringExecution"
+
+
+def _is_position(value: Any) -> TypeGuard[int]:
+    """A 1-based position: a whole number of at least 1 (booleans are not numbers here)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _executed_values(raw: Any, where: str, what: str) -> tuple[dict[str, str], str | None]:
+    """Check a {parameter: value} map of executed values. Values come back as strings."""
+    example = '{"Reps": 8}'
+    if not isinstance(raw, dict) or not raw:
+        return {}, f"{where}: {what} must be a non-empty map of parameter to value, e.g. {example}."
+    bad = sorted(str(p) for p in raw if p not in _KNOWN_PARAMS)
+    if bad:
+        return {}, f"{where}: {what} has unknown parameter(s) {bad}. Allowed: {sorted(_KNOWN_PARAMS)}."
+    values: dict[str, str] = {}
+    for parameter, value in raw.items():
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)) or not str(value).strip():
+            return {}, f"{where}: {what} value for {parameter} must be a number or a non-empty string."
+        values[parameter] = str(value).strip()
+    return values, None
+
+
+@dataclass
+class _SetMarks:
+    """What a `mark_sets` selection asks for, as (block, exercise, set) positions from 1."""
+
+    complete: list[tuple[int, int, int]] = field(default_factory=list)
+    executed: dict[tuple[int, int, int], dict[str, str]] = field(default_factory=dict)
+    uncomplete: list[tuple[int, int, int]] = field(default_factory=list)
+    add: list[tuple[int, int, dict[str, str]]] = field(default_factory=list)
+
+
+def _set_parameters(a_set: dict[str, Any]) -> list[str]:
+    return [
+        str(pv["parameter"])
+        for pv in a_set.get("parameterValues") or []
+        if isinstance(pv, dict) and pv.get("parameter")
+    ]
+
+
+def _plan_set_marks(blocks: list[dict[str, Any]], selection: Any) -> tuple[_SetMarks | None, str | None]:
+    """Turn a `mark_sets` selection into a plan. Nothing is changed here.
+
+    Positions count from 1, in the order `tp_get_strength_workout` lists them.
+    Each item names a `block`; `exercise` narrows it to one exercise in that
+    block; `sets` picks set positions and `first` the first N sets. Without
+    `sets` or `first`, every set of the addressed exercise(s) is meant. The
+    chosen sets are completed, or un-completed with `complete: false`;
+    `executed` gives the values to record on them. An item with `add` instead
+    appends one executed-only set to a single exercise.
+
+    Returns (plan, None), or (None, message) for the first problem found.
+    """
+    if not isinstance(selection, list) or not selection:
+        return None, "mark_sets must be a non-empty list, e.g. [{\"block\": 1, \"sets\": [1]}]."
+    plan = _SetMarks()
+    for n, item in enumerate(selection, start=1):
+        where = f"mark_sets item {n}"
+        if not isinstance(item, dict):
+            return None, f"{where} must be an object such as {{\"block\": 1, \"sets\": [1]}}."
+        unknown = sorted(str(k) for k in set(item) - _MARK_SETS_KEYS)
+        if unknown:
+            return None, (
+                f"{where}: unknown key(s) {unknown}; use block, exercise, sets, first, "
+                "complete, executed, add."
+            )
+        block_no = item.get("block")
+        if not _is_position(block_no):
+            return None, f"{where}: block must be a whole number from 1."
+        if block_no > len(blocks):
+            return None, f"{where}: block {block_no} does not exist; the workout has {len(blocks)} block(s)."
+        prescriptions = blocks[block_no - 1].get("prescriptions") or []
+        if "exercise" in item:
+            exercise_no = item["exercise"]
+            if not _is_position(exercise_no):
+                return None, f"{where}: exercise must be a whole number from 1."
+            if exercise_no > len(prescriptions):
+                return None, (
+                    f"{where}: block {block_no} has {len(prescriptions)} exercise(s); "
+                    f"exercise {exercise_no} does not exist."
+                )
+            exercise_nos = [exercise_no]
+        else:
+            exercise_nos = list(range(1, len(prescriptions) + 1))
+        if not exercise_nos:
+            return None, f"{where}: block {block_no} has no exercises."
+
+        if "add" in item:
+            others = sorted(k for k in ("sets", "first", "complete", "executed") if k in item)
+            if others:
+                return None, f"{where}: add stands alone with block and exercise; remove {others}."
+            if len(exercise_nos) != 1:
+                return None, (
+                    f"{where}: block {block_no} has {len(exercise_nos)} exercises; "
+                    "say which one gets the added set with exercise."
+                )
+            values, problem = _executed_values(item["add"], where, "add")
+            if problem:
+                return None, problem
+            prescription = prescriptions[exercise_nos[0] - 1]
+            columns = [
+                str(c["parameter"])
+                for c in prescription.get("parameters") or []
+                if isinstance(c, dict) and c.get("parameter")
+            ]
+            for a_set in prescription.get("sets") or []:
+                columns.extend(p for p in _set_parameters(a_set) if p not in columns)
+            spot = f"block {block_no}, exercise {exercise_nos[0]}"
+            if not columns:
+                return None, f"{where}: {spot} has no planned parameters, so a done set cannot be added to it."
+            strangers = sorted(p for p in values if p not in columns)
+            if strangers:
+                return None, f"{where}: {spot} does not use {strangers}; it uses {columns}."
+            plan.add.append((block_no, exercise_nos[0], values))
+            continue
+
+        complete = item.get("complete", True)
+        if not isinstance(complete, bool):
+            return None, f"{where}: complete must be true or false."
+        values = {}
+        if "executed" in item:
+            if not complete:
+                return None, f"{where}: executed values go with completed sets; drop executed or complete: false."
+            values, problem = _executed_values(item["executed"], where, "executed")
+            if problem:
+                return None, problem
+        if "sets" in item and "first" in item:
+            return None, f"{where}: give sets or first, not both."
+        for exercise_no in exercise_nos:
+            sets = prescriptions[exercise_no - 1].get("sets") or []
+            count = len(sets)
+            spot = f"block {block_no}, exercise {exercise_no}"
+            if count == 0:
+                return None, f"{where}: {spot} has no sets."
+            if "sets" in item:
+                chosen = item["sets"]
+                if not isinstance(chosen, list) or not chosen or not all(_is_position(c) for c in chosen):
+                    return None, f"{where}: sets must be a list of set numbers from 1, e.g. [1, 2]."
+                too_big = sorted({c for c in chosen if c > count})
+                if too_big:
+                    return None, f"{where}: {spot} has {count} set(s); set {too_big[0]} does not exist."
+                set_nos = sorted(set(chosen))
+            elif "first" in item:
+                first = item["first"]
+                if not _is_position(first):
+                    return None, f"{where}: first must be a whole number from 1."
+                if first > count:
+                    return None, f"{where}: {spot} has {count} set(s); first {first} is too many."
+                set_nos = list(range(1, first + 1))
+            else:
+                set_nos = list(range(1, count + 1))
+            for set_no in set_nos:
+                target = (block_no, exercise_no, set_no)
+                if values:
+                    present = _set_parameters(sets[set_no - 1])
+                    missing = sorted(p for p in values if p not in present)
+                    if missing:
+                        return None, f"{where}: {spot}, set {set_no} has no {missing}; it has {present}."
+                    plan.executed.setdefault(target, {}).update(values)
+                (plan.complete if complete else plan.uncomplete).append(target)
+    plan.complete = sorted(set(plan.complete))
+    plan.uncomplete = sorted(set(plan.uncomplete))
+    both = sorted(set(plan.complete) & set(plan.uncomplete))
+    if both:
+        block_no, exercise_no, set_no = both[0]
+        return None, (
+            f"mark_sets: block {block_no}, exercise {exercise_no}, set {set_no} is both "
+            "completed and un-completed in this call."
+        )
+    return plan, None
+
+
+def _grouped(targets: list[tuple[int, int, int]]) -> list[dict[str, Any]]:
+    groups: dict[tuple[int, int], list[int]] = {}
+    for block_no, exercise_no, set_no in sorted(targets):
+        groups.setdefault((block_no, exercise_no), []).append(set_no)
+    return [{"block": b, "exercise": e, "sets": set_nos} for (b, e), set_nos in groups.items()]
+
+
+def _apply_set_marks(blocks: list[dict[str, Any]], plan: _SetMarks) -> dict[str, list[dict[str, Any]]]:
+    """Carry out a plan from `_plan_set_marks`, the way the mobile app does. In-place.
+
+    - Completing a set flags it and fills each blank `executedValue` from the
+      prescribed one; a value given in `executed` is recorded instead (and
+      replaces one already there). An executed value that is already there and
+      not named is never overwritten.
+    - Un-completing a set clears the flag and keeps its executed values.
+    - An added set is `setOrigin: "AddedDuringExecution"`, complete, with
+      executed values only.
+    - A block's own `isComplete` is then whether every one of its sets is
+      complete. No other set, exercise or block is touched.
+
+    Returns `marked_sets` (sets newly completed, grouped as
+    `[{"block": 1, "exercise": 1, "sets": [1, 2]}]`), plus `unmarked_sets`
+    (newly un-completed) and `added_sets` when the plan asked for those.
+    """
+    def the_set(target: tuple[int, int, int]) -> dict[str, Any]:
+        block_no, exercise_no, set_no = target
+        found: dict[str, Any] = blocks[block_no - 1]["prescriptions"][exercise_no - 1]["sets"][set_no - 1]
+        return found
+
+    marked: list[tuple[int, int, int]] = []
+    for target in plan.complete:
+        a_set = the_set(target)
+        if not a_set.get("isComplete"):
+            marked.append(target)
+        a_set["isComplete"] = True
+        given = plan.executed.get(target, {})
+        for pv in a_set.get("parameterValues") or []:
+            if pv.get("parameter") in given:
+                pv["executedValue"] = given[pv["parameter"]]
+            elif pv.get("executedValue") is None:
+                pv["executedValue"] = pv.get("prescribedValue")
+
+    unmarked: list[tuple[int, int, int]] = []
+    for target in plan.uncomplete:
+        a_set = the_set(target)
+        if a_set.get("isComplete"):
+            unmarked.append(target)
+        a_set["isComplete"] = False
+
+    added: list[dict[str, Any]] = []
+    for block_no, exercise_no, values in plan.add:
+        sets = blocks[block_no - 1]["prescriptions"][exercise_no - 1].setdefault("sets", [])
+        sets.append(
+            {
+                "id": _u(),
+                "setOrigin": _ADDED_DURING_EXECUTION,
+                "isComplete": True,
+                "parameterValues": [
+                    {
+                        "id": _u(),
+                        "parameter": parameter,
+                        "prescribedValue": None,
+                        "executedValue": value,
+                        "inputFormat": _input_format(parameter),
+                    }
+                    for parameter, value in values.items()
+                ],
+            }
+        )
+        added.append({"block": block_no, "exercise": exercise_no, "set": len(sets)})
+
+    touched = {t[0] for t in plan.complete} | {t[0] for t in plan.uncomplete} | {a[0] for a in plan.add}
+    for block_no in touched:
+        block = blocks[block_no - 1]
+        all_sets = [s for p in block.get("prescriptions") or [] for s in p.get("sets") or []]
+        block["isComplete"] = bool(all_sets) and all(s.get("isComplete") for s in all_sets)
+
+    report: dict[str, list[dict[str, Any]]] = {"marked_sets": _grouped(marked)}
+    if plan.uncomplete:
+        report["unmarked_sets"] = _grouped(unmarked)
+    if plan.add:
+        report["added_sets"] = added
+    return report
+
+
 _COMPLETED_AS_PLANNED = "CompletedAsPlanned"
+# What the mobile app writes for a session executed set by set, part-done or
+# not (observed 2026-12-25). Used for marks made set by set with `mark_sets`.
+_MOBILE_EXECUTION = "MobileExecution"
 
 
-def _stamp_completion(doc: dict[str, Any], now: datetime | None = None) -> str:
+_DEFAULT_COMPLETION_TIME = _time(12, 0, 0)
+
+
+def _on_its_own_day(prescribed: str, start_time: Any) -> datetime:
+    """The workout's own date at its planned start time, or at 12:00 when it has none."""
+    try:
+        clock = _time.fromisoformat(str(start_time).strip()).replace(microsecond=0, tzinfo=None)
+    except ValueError:
+        clock = _DEFAULT_COMPLETION_TIME
+    return datetime.combine(_date.fromisoformat(prescribed), clock)
+
+
+def _parse_completed_at(value: Any, workout_date: str | None) -> tuple[datetime | None, str | None]:
+    """Read `completed_at`: a date and time, or a time alone on the workout's own date.
+
+    Returns (moment, None) or (None, message). Any zone is dropped:
+    TrainingPeaks stores these times with none, as wall-clock time.
+    """
+    hint = 'completed_at must be "YYYY-MM-DDTHH:MM", or "HH:MM" for that time on the workout\'s own date.'
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return None, hint
+    if text[-1] in "Zz":
+        text = text[:-1] + "+00:00"
+    try:
+        clock = _time.fromisoformat(text)
+    except ValueError:
+        if len(text) <= 10:  # a date with no time says nothing about when
+            return None, hint
+        try:
+            moment = datetime.fromisoformat(text)
+        except ValueError:
+            return None, hint
+    else:
+        if workout_date is None:
+            return None, "completed_at gives a time only, and the workout has no date to put it on."
+        moment = datetime.combine(_date.fromisoformat(workout_date), clock)
+    return moment.replace(microsecond=0, tzinfo=None), None
+
+
+def _stamp_completion(
+    doc: dict[str, Any],
+    now: datetime | None = None,
+    source: str = _COMPLETED_AS_PLANNED,
+    at: datetime | None = None,
+) -> str:
     """Stamp the workout itself as completed, the way the TrainingPeaks apps do.
 
     In-place. Flagging every set complete makes a workout Compliant, but the
     apps only show a workout dated today as done when it also carries this
-    workout-level stamp (see the module notes).
+    workout-level stamp, and TrainingPeaks' exercise history lists only
+    workouts that carry one (see the module notes).
 
-    The stamp is written only when it is needed and safe:
-      - a workout that already has a completion time or source - a
-        device-synced one, or one ticked in the app - is left exactly as it is;
-      - a workout dated any day other than today (by this machine's clock) is
-        left as it is. A past day already shows as done from compliance alone,
-        and a completion time on a different day from the workout's own date
-        is something the app has not been seen to write.
+    The time written is when the session was done: `at` when the caller
+    gave one; otherwise the moment of the call for a workout dated today,
+    and for a workout dated an earlier day its own date at its planned start
+    time (12:00 when it has none). It is not written when:
+      - the workout already has a completion time or source - a
+        device-synced one, or one completed in the app - which is left
+        exactly as it is;
+      - the workout is dated after today (by this machine's clock), or has
+        no usable date. Completing a workout that has not come round yet is
+        something the apps have not been seen to do.
 
-    Returns "written", "already_completed" or "other_day".
+    `source` is written to both source fields: "CompletedAsPlanned" for a
+    whole-workout mark (what the web app's "complete as planned" writes),
+    "MobileExecution" for marks made set by set.
+
+    Returns "written", "already_completed" or "other_day" (dated after today).
     """
     if doc.get("completedDateTime") is not None or doc.get("completionSource") is not None:
         return "already_completed"
     moment = (now or datetime.now()).replace(microsecond=0, tzinfo=None)
-    if str(doc.get("prescribedDate") or "")[:10] != moment.date().isoformat():
+    prescribed = _iso_date(str(doc.get("prescribedDate") or "")[:10])
+    if prescribed is None or prescribed > moment.date().isoformat():
         return "other_day"
+    if at is not None:
+        moment = at.replace(microsecond=0, tzinfo=None)
+    elif prescribed < moment.date().isoformat():
+        moment = _on_its_own_day(prescribed, doc.get("prescribedStartTime"))
     stamp = moment.isoformat()
-    doc["completionSource"] = _COMPLETED_AS_PLANNED
+    doc["completionSource"] = source
     if doc.get("structureCompletionSource") is None:
-        doc["structureCompletionSource"] = _COMPLETED_AS_PLANNED
+        doc["structureCompletionSource"] = source
     if doc.get("startDateTime") is None:
         doc["startDateTime"] = stamp
     doc["completedDateTime"] = stamp
@@ -894,6 +1245,8 @@ async def tp_update_strength_workout(
     date: str | None = None,
     exercise_edits: list[dict[str, Any]] | None = None,
     start_time: str | None = None,
+    mark_sets: list[dict[str, Any]] | None = None,
+    completed_at: str | None = None,
 ) -> dict[str, Any]:
     """Update an existing strength workout in place (blocks, title, instructions, start time).
 
@@ -915,13 +1268,17 @@ async def tp_update_strength_workout(
             adds them after the existing blocks.
         mark_complete: Mark every set complete and copy prescribed values into
             executed ones, so the workout reports real volume and compliance.
-            If the workout is dated today, also stamp the workout itself as
-            completed the way the TrainingPeaks apps do when a workout is
-            ticked, so it shows as done on the day. A workout dated another
-            day is not stamped (a past day already shows as done), and an
-            existing completion stamp is never changed. The result's
-            `completion_stamp` says which: "written", "other_day" or
-            "already_completed". "Today" is the date on the machine running
+            Also stamp the workout itself as completed the way the
+            TrainingPeaks apps do, so it shows as done on the day and counts
+            in the exercise history. The completion time is `completed_at`
+            when given; otherwise the time of the call for a workout dated
+            today, and for a workout dated an earlier day its own date at
+            its planned start time (12:00 if it has none). A workout dated
+            after today is not stamped, and an existing completion stamp is
+            never changed. The result's `completion_stamp` says which:
+            "written" (the time is then in `completed_at`), "other_day"
+            (dated after today) or "already_completed". "Today"
+            is the date on the machine running
             the server and the stamp is its clock time, so a server in a
             container on UTC should have TZ set to the athlete's time zone.
             Use when logging a session already performed. Existing executed
@@ -931,10 +1288,44 @@ async def tp_update_strength_workout(
         start_time: Optional new planned start time of day, "HH:MM" or
             "HH:MM:SS" (24-hour) — the calendar's start-time field, which also
             orders same-day workouts. Pass "" to clear it.
+        mark_sets: Mark, un-mark or log individual sets, when only part of the
+            workout was done or it was done differently. A list of items that
+            pick sets by position, counting from 1 in the order
+            tp_get_strength_workout lists them: `{"block": 1}` is every set in
+            block 1; `{"block": 2, "sets": [1]}` is the first set of block 2;
+            `{"block": 2, "first": 2}` is its first two sets; add
+            `"exercise": N` to pick one exercise in a block that has several.
+            By default the chosen sets are flagged complete, with executed
+            values copied from the prescribed ones where blank. Per item:
+              - `"executed": {"Reps": 8}` records those values on the chosen
+                sets instead (parameters the set already has);
+              - `"complete": false` un-marks the chosen sets and keeps their
+                executed values, as the mobile app does;
+              - `"add": {"Reps": 6}` appends one extra done set, one that was
+                not planned, to a single exercise (no sets/first with it).
+                Not yet tried in a Superset or Circuit block, where
+                TrainingPeaks may want equal set counts and refuse it.
+            Nothing else is touched. Positions refer to the workout as it
+            stands before the marks of this call (after any blocks or
+            exercise_edits in the same call). A call that completes or adds a
+            set also stamps the workout as completed when it has no stamp
+            yet, as the mobile app does even for a part-done session
+            (`completion_stamp`, as for mark_complete); un-marking never
+            removes a stamp. Cannot be combined with mark_complete. Use
+            dry_run first to check the addressing.
+        completed_at: When the session was actually done, for a call with
+            mark_complete or mark_sets that logs it afterwards:
+            "YYYY-MM-DDTHH:MM", or "HH:MM" for that time on the workout's
+            own date, in the athlete's local time (any zone is dropped). It
+            becomes the workout's completion time when a stamp is written;
+            a workout that already has one keeps it.
 
     Returns:
         Dict with the workout_id, before/after block and set counts, the fields
-        changed, and (for dry runs) `dry_run: True` with nothing written.
+        changed, and (for dry runs) `dry_run: True` with nothing written. With
+        mark_sets, `marked_sets` lists the sets newly completed, and
+        `unmarked_sets` / `added_sets` those un-marked or added. When a
+        completion stamp is written, `completed_at` is the time stored.
     """
     wid = str(workout_id).strip()
     if not wid:
@@ -951,6 +1342,17 @@ async def tp_update_strength_workout(
         date = _iso_date(date)
         if not date:
             return _err("VALIDATION_ERROR", "date must be YYYY-MM-DD.")
+    if mark_sets is not None and mark_complete:
+        return _err(
+            "VALIDATION_ERROR",
+            "Use mark_complete (everything) or mark_sets (chosen sets), not both.",
+        )
+    if completed_at is not None:
+        if not mark_complete and mark_sets is None:
+            return _err("VALIDATION_ERROR", "completed_at goes with mark_complete or mark_sets.")
+        _, problem = _parse_completed_at(completed_at, "2000-01-01")
+        if problem:
+            return _err("VALIDATION_ERROR", problem)
     if (
         blocks is None
         and title is None
@@ -958,12 +1360,13 @@ async def tp_update_strength_workout(
         and date is None
         and not exercise_edits
         and start_time is None
+        and mark_sets is None
         and not mark_complete
     ):
         return _err(
             "VALIDATION_ERROR",
             "Nothing to update: provide blocks, exercise_edits, title, instructions, "
-            "date, start_time or mark_complete.",
+            "date, start_time, mark_sets or mark_complete.",
         )
     try:
         start_time_norm = _normalise_start_time(start_time)
@@ -1032,13 +1435,45 @@ async def tp_update_strength_workout(
                 if start_time is not None:
                     doc["prescribedStartTime"] = start_time_norm
                     changed.append("start_time")
+                done_at: datetime | None = None
+                if completed_at is not None:
+                    # A time alone goes on the workout's date as it stands
+                    # after any move in this same call.
+                    own_date = _iso_date(str(doc.get("prescribedDate") or "")[:10])
+                    done_at, problem = _parse_completed_at(completed_at, own_date)
+                    if done_at is None:
+                        return _err("VALIDATION_ERROR", problem or "completed_at could not be read.")
+                    if done_at > datetime.now() + timedelta(days=1):
+                        return _err("VALIDATION_ERROR", "completed_at is in the future.")
                 completion_stamp: str | None = None
+                set_marks: dict[str, list[dict[str, Any]]] | None = None
                 if mark_complete:
                     _mark_complete(doc.get("blocks") or [])
                     changed.append("mark_complete")
-                    completion_stamp = _stamp_completion(doc)
+                    completion_stamp = _stamp_completion(doc, at=done_at)
                     if completion_stamp == "written":
                         changed.append("completion stamp")
+                elif mark_sets is not None:
+                    # Positions refer to the blocks as they stand after any
+                    # replace, append or exercise edit in this same call.
+                    current_blocks = doc.get("blocks") or []
+                    plan, problem = _plan_set_marks(current_blocks, mark_sets)
+                    if plan is None:
+                        return _err("VALIDATION_ERROR", problem or "mark_sets could not be read.")
+                    set_marks = _apply_set_marks(current_blocks, plan)
+                    changed.append("mark_sets")
+                    if plan.complete or plan.add:
+                        # Something was done: the mobile app stamps even a
+                        # part-done session. Un-marking alone stamps nothing.
+                        completion_stamp = _stamp_completion(doc, source=_MOBILE_EXECUTION, at=done_at)
+                        if completion_stamp == "written":
+                            changed.append("completion stamp")
+                    elif done_at is not None:
+                        return _err(
+                            "VALIDATION_ERROR",
+                            "completed_at goes with a call that completes or adds a set; "
+                            "this one only un-marks.",
+                        )
 
                 doc["snapshot"] = _recount(doc.get("blocks") or [])
 
@@ -1056,6 +1491,10 @@ async def tp_update_strength_workout(
                     }
                     if completion_stamp is not None:
                         preview["completion_stamp"] = completion_stamp
+                    if completion_stamp == "written":
+                        preview["completed_at"] = doc.get("completedDateTime")
+                    if set_marks is not None:
+                        preview.update(set_marks)
                     return preview
 
                 r = await h.post(
@@ -1094,6 +1533,10 @@ async def tp_update_strength_workout(
         }
         if completion_stamp is not None:
             result["completion_stamp"] = completion_stamp
+        if completion_stamp == "written":
+            result["completed_at"] = doc.get("completedDateTime")
+        if set_marks is not None:
+            result.update(set_marks)
         # The upsert must edit in place; a different id means a duplicate was
         # created and the caller needs to know immediately.
         if returned != wid:
@@ -1172,7 +1615,10 @@ def _fmt_set(s: dict[str, Any]) -> dict[str, Any]:
             prescribed[p] = pv["prescribedValue"]
         if pv.get("executedValue") is not None:
             executed[p] = pv["executedValue"]
-    return {"prescribed": prescribed, "executed": executed, "complete": bool(s.get("isComplete"))}
+    out: dict[str, Any] = {"prescribed": prescribed, "executed": executed, "complete": bool(s.get("isComplete"))}
+    if s.get("setOrigin") == _ADDED_DURING_EXECUTION:
+        out["added"] = True  # done but not planned (the mobile app, or mark_sets add)
+    return out
 
 
 def _fmt_prescription(p: dict[str, Any]) -> dict[str, Any]:
